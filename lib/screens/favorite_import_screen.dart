@@ -42,6 +42,7 @@ class FavoriteImportScreen extends StatefulWidget {
     this.credentials,
     this.lists,
     this.search,
+    this.richSearch,
     this.fold,
     this.picaClient,
     this.ehClient,
@@ -54,6 +55,7 @@ class FavoriteImportScreen extends StatefulWidget {
   final ExternalCredentialStore? credentials;
   final ReadingListStore? lists;
   final ImportSearch? search;
+  final ImportRichSearch? richSearch;
   final String Function(String text)? fold;
   final PicaClient? picaClient;
   final EhFavoritesClient? ehClient;
@@ -240,18 +242,34 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
   }
 
   Future<List<({int id, String title})>> _search(String query) async {
+    final rich = await _searchRich(query);
+    return <({int id, String title})>[
+      for (final hit in rich) (id: hit.id, title: hit.title),
+    ];
+  }
+
+  Future<List<({int id, String title, String cover})>> _searchRich(
+    String query,
+  ) async {
+    final injectedRich = widget.richSearch;
+    if (injectedRich != null) {
+      return injectedRich(query);
+    }
     final injected = widget.search;
     if (injected != null) {
-      return injected(query);
+      final hits = await injected(query);
+      return <({int id, String title, String cover})>[
+        for (final hit in hits) (id: hit.id, title: hit.title, cover: ''),
+      ];
     }
     final result = await searchComicPage(
       host: host,
       query: query,
       pageNumber: 1,
     );
-    return <({int id, String title})>[
+    return <({int id, String title, String cover})>[
       for (final comic in result.page.comics)
-        (id: comic.id, title: comic.title),
+        (id: comic.id, title: comic.title, cover: comic.cover),
     ];
   }
 
@@ -821,6 +839,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       final run = await matchPending(
         checkpoint: current.copyWith(paused: false, pauseReason: ''),
         search: _search,
+        richSearch: _searchRich,
         wait: _wait,
         fold: _fold,
         cancelled: () => _cancel || !mounted || epoch != _clearEpoch,
@@ -910,6 +929,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
             ReadingListWorkEntry(
               id: item.wnacgId!,
               title: _savedTitle(item),
+              cover: _savedCover(item),
               sourceHost: _currentHost(),
               batchLabel: current.source == 'eh' ? 'E-Hentai' : '哔咔',
             ),
@@ -987,6 +1007,15 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       }
     }
     return item.title;
+  }
+
+  String _savedCover(ImportItem item) {
+    for (final candidate in item.candidates) {
+      if (candidate.id == item.wnacgId && candidate.cover.trim().isNotEmpty) {
+        return candidate.cover.trim();
+      }
+    }
+    return '';
   }
 
   String _currentHost() {
@@ -1183,6 +1212,7 @@ class _FavoriteImportScreenState extends State<FavoriteImportScreen> {
       final single = await matchSingleItem(
         item: pendingItem,
         search: _search,
+        richSearch: _searchRich,
         wait: _wait,
         fold: _fold,
         gap: favoriteImportGap,

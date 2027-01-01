@@ -17,16 +17,19 @@ class ImportCandidate {
     required this.id,
     required this.title,
     this.exact = false,
+    this.cover = '',
   });
 
   final int id;
   final String title;
   final bool exact;
+  final String cover;
 
   Map<String, Object?> toJson() => <String, Object?>{
     'id': id,
     'title': title,
     if (exact) 'exact': true,
+    if (cover.trim().isNotEmpty) 'cover': cover.trim(),
   };
 
   static ImportCandidate? fromJson(Object? raw) {
@@ -38,7 +41,13 @@ class ImportCandidate {
     if (id is! int || id <= 0 || title is! String || title.trim().isEmpty) {
       return null;
     }
-    return ImportCandidate(id: id, title: title, exact: raw['exact'] == true);
+    final cover = raw['cover'] is String ? (raw['cover'] as String).trim() : '';
+    return ImportCandidate(
+      id: id,
+      title: title,
+      exact: raw['exact'] == true,
+      cover: cover,
+    );
   }
 }
 
@@ -290,7 +299,12 @@ ImportCheckpoint mergePulledPage({
 ImportItem applyTitleMatch(ImportItem item, TitleMatch match) {
   final candidates = <ImportCandidate>[
     for (final hit in match.hits.take(5))
-      ImportCandidate(id: hit.id, title: hit.title, exact: hit.exact),
+      ImportCandidate(
+        id: hit.id,
+        title: hit.title,
+        exact: hit.exact,
+        cover: hit.cover,
+      ),
   ];
   switch (match.confidence) {
     case MatchConfidence.high:

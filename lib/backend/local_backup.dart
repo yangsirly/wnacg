@@ -45,9 +45,14 @@ String formatLocalBackupFilename(DateTime timestamp) {
       '${two(local.hour)}${two(local.minute)}${two(local.second)}.json';
 }
 
+const String _readingListMetaKey = 'lab_shared_reading_lists_meta_v1';
+
 const Set<String> _shelfMarkerProperties = <String>{portableShelfKey};
 
-const Set<String> _readingListProperties = <String>{portableListsKey};
+const Set<String> _readingListProperties = <String>{
+  portableListsKey,
+  _readingListMetaKey,
+};
 
 const Set<String> _discoverRuleProperties = <String>{
   portableDiscoverEnabledKey,
@@ -85,6 +90,7 @@ const Set<String> localBackupRecommendV2StyleKeys = recommendSchemaV2StyleKeys;
 const Set<String> _labJsonProperties = <String>{
   portableShelfKey,
   portableListsKey,
+  _readingListMetaKey,
   portableDiscoverUpdatesKey,
   portableDiscoverRankKey,
   portableCreatorWatchKey,
@@ -577,6 +583,107 @@ bool _isSafePropertyPayload(String key, String value) {
             (item['works'] as String).length <= 550000,
       );
     }
+    if (key == _readingListMetaKey) {
+      final lists = decoded['lists'];
+      if (decoded.keys.any(
+            (item) => item is! String || !{'v', 'lists'}.contains(item),
+          ) ||
+          lists is! Map ||
+          lists.length > 100) {
+        return false;
+      }
+      for (final entry in lists.entries) {
+        if (entry.key is! String ||
+            (entry.key as String).isEmpty ||
+            (entry.key as String).length > 128 ||
+            entry.value is! Map) {
+          return false;
+        }
+        final listMeta = entry.value as Map;
+        if (listMeta.keys.any(
+          (field) => field is! String || !{'batch', 'works'}.contains(field),
+        )) {
+          return false;
+        }
+        if (listMeta.containsKey('batch')) {
+          final batch = listMeta['batch'];
+          if (batch is! Map ||
+              batch.keys.any(
+                (f) => f is! String || !{'at', 'src', 'lbl'}.contains(f),
+              )) {
+            return false;
+          }
+          if (batch.containsKey('at') &&
+              (batch['at'] is! int || (batch['at'] as int) < 0)) {
+            return false;
+          }
+          if (batch.containsKey('src') &&
+              (batch['src'] is! String || (batch['src'] as String).length > 64)) {
+            return false;
+          }
+          if (batch.containsKey('lbl') &&
+              (batch['lbl'] is! String ||
+                  (batch['lbl'] as String).length > 120)) {
+            return false;
+          }
+        }
+        if (listMeta.containsKey('works')) {
+          final works = listMeta['works'];
+          if (works is! Map || works.length > 10000) {
+            return false;
+          }
+          for (final workEntry in works.entries) {
+            if (workEntry.key is! String ||
+                (workEntry.key as String).isEmpty ||
+                (workEntry.key as String).length > 128 ||
+                workEntry.value is! Map) {
+              return false;
+            }
+            final wm = workEntry.value as Map;
+            if (wm.keys.any(
+              (f) =>
+                  f is! String ||
+                  !{'c', 'h', 'at', 'p', 't', 'd', 'b'}.contains(f),
+            )) {
+              return false;
+            }
+            if (wm.containsKey('c') &&
+                (wm['c'] is! String || (wm['c'] as String).length > 1024)) {
+              return false;
+            }
+            if (wm.containsKey('h') &&
+                (wm['h'] is! String || (wm['h'] as String).length > 256)) {
+              return false;
+            }
+            if (wm.containsKey('at') &&
+                (wm['at'] is! int || (wm['at'] as int) < 0)) {
+              return false;
+            }
+            if (wm.containsKey('p') &&
+                (wm['p'] is! int || (wm['p'] as int) < 0)) {
+              return false;
+            }
+            if (wm.containsKey('d') &&
+                (wm['d'] is! String || (wm['d'] as String).length > 32)) {
+              return false;
+            }
+            if (wm.containsKey('b') &&
+                (wm['b'] is! String || (wm['b'] as String).length > 120)) {
+              return false;
+            }
+            if (wm.containsKey('t')) {
+              final tags = wm['t'];
+              if (tags is! List ||
+                  tags.length > 24 ||
+                  !tags.every((tag) => tag is String && tag.length <= 64)) {
+                return false;
+              }
+            }
+          }
+        }
+      }
+      return true;
+    }
     if (key == portableCreatorWatchKey) {
       final authors = decoded['authors'];
       final hits = decoded['hits'];
@@ -672,7 +779,7 @@ bool _isSafePropertyPayload(String key, String value) {
 }
 
 bool _safeShelfItem(Map item) {
-  const fields = <String>{'rl', 'la', 't', 'tags', 'n', 'at'};
+  const fields = <String>{'rl', 'la', 't', 'c', 'tags', 'n', 'at'};
   if (item.keys.any((key) => key is! String || !fields.contains(key))) {
     return false;
   }
@@ -687,6 +794,10 @@ bool _safeShelfItem(Map item) {
   }
   if (item.containsKey('t') &&
       (item['t'] is! String || (item['t'] as String).length > 120)) {
+    return false;
+  }
+  if (item.containsKey('c') &&
+      (item['c'] is! String || (item['c'] as String).length > 512)) {
     return false;
   }
   if (item.containsKey('n') &&

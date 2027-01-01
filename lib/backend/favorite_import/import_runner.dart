@@ -6,6 +6,9 @@ import 'title_match.dart';
 typedef ImportSearch =
     Future<List<({int id, String title})>> Function(String query);
 
+typedef ImportRichSearch =
+    Future<List<({int id, String title, String cover})>> Function(String query);
+
 class MatchProgress {
   const MatchProgress({
     required this.checkpoint,
@@ -46,6 +49,7 @@ class SingleMatchResult {
 Future<SingleMatchResult> matchSingleItem({
   required ImportItem item,
   required ImportSearch search,
+  ImportRichSearch? richSearch,
   required Future<void> Function(Duration delay) wait,
   String Function(String text)? fold,
   Duration gap = favoriteImportGap,
@@ -70,7 +74,20 @@ Future<SingleMatchResult> matchSingleItem({
       );
     }
     try {
-      final hits = await search(activeQuery);
+      final List<({int id, String title})> hits;
+      Map<int, String>? coversById;
+      if (richSearch != null) {
+        final richHits = await richSearch(activeQuery);
+        hits = <({int id, String title})>[
+          for (final hit in richHits) (id: hit.id, title: hit.title),
+        ];
+        coversById = <int, String>{
+          for (final hit in richHits)
+            if (hit.cover.trim().isNotEmpty) hit.id: hit.cover.trim(),
+        };
+      } else {
+        hits = await search(activeQuery);
+      }
       searched = true;
       if (hits.isEmpty && !hasOverride) {
         if (!usedFold && fold != null) {
@@ -110,6 +127,7 @@ Future<SingleMatchResult> matchSingleItem({
         externalTitle: item.title,
         author: item.author,
         hits: hits,
+        coversById: coversById,
         fold: fold,
         queryOverride: activeQuery,
       );
@@ -156,6 +174,7 @@ Future<SingleMatchResult> matchSingleItem({
 Future<MatchRun> matchPending({
   required ImportCheckpoint checkpoint,
   required ImportSearch search,
+  ImportRichSearch? richSearch,
   required Future<void> Function(Duration delay) wait,
   String Function(String text)? fold,
   Duration gap = favoriteImportGap,
@@ -199,6 +218,7 @@ Future<MatchRun> matchPending({
     final single = await matchSingleItem(
       item: item,
       search: search,
+      richSearch: richSearch,
       wait: wait,
       fold: fold,
       gap: gap,

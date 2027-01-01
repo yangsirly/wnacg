@@ -5,7 +5,7 @@
 - `wnacg_sync.py`
 - `site_verify.py`
 
-进程只听 `127.0.0.1:8787`。官网 Cookie 只在 `POST /v1/session` 里用一次，向 `{origin}/users.html` 确认登录，然后丢掉。库里只存 Sync Token 的 SHA-256。表是 `users`、`tokens`、`blobs`、`pair_codes`，没有 cookie 列，也没有 password 列。
+进程只听 `127.0.0.1:8787`。官网 Cookie 只在 `POST /v1/session` 里用一次，向 `{origin}/users.html` 确认登录，然后丢掉。库里只存 Sync Token 的 SHA-256。表是 `users`、`tokens`、`blobs`、`blob_history`、`pair_codes`，没有 cookie 列，也没有 password 列。
 
 普通桶密文上限是 2MB 再加 64KB，`history` 是 4MB 再加 64KB。多出来的 64KB 用来装下客户端在明文上限处生成的 gzip 信封。再大返回 413。修订号用 `If-Match`，不一致返回 409，正文是云端当前的 `rev`、`ciphertext`、`sha256`、`updated_at`（毫秒）。
 
@@ -45,8 +45,24 @@ curl -fsS http://127.0.0.1:8787/healthz
 存储与登录防护可通过以下环境变量或命令行参数调整（非法值启动时返回退出码 `2`）：
 
 - `WNACG_SYNC_ALLOWED_ORIGINS`（`--allowed-origins`）：逗号分隔的允许登录来源域名或后缀（例如 `wnacg.com,*.wnacg.com` 或 `.wnacg.com`），不在白名单内的 `POST /v1/session` 会在发起上游请求前返回 `403`（`origin_not_allowed`）。留空则允许任意规范公网 HTTPS 来源。
+- `WNACG_SYNC_CANONICAL_MIRROR_HOSTS`（`--canonical-mirror-hosts`）：可选，逗号分隔的额外官方同族镜像域名或后缀（`*.suffix` / `.suffix`），用于追加到内置官方 wnacg 镜像族归一化规则中（内置已默认覆盖当前与历史官方预设镜像及其 `www.`/`m.` 子域；非官方/第三方域名始终按精确 `origin` 严格隔离）。
 - `WNACG_SYNC_MAX_DB_BYTES`（`--max-db-bytes`）：全局密文存储配额（默认 `536870912`，即 512 MiB；`0` 表示不限制），同时设置 SQLite `PRAGMA max_page_count`。超出配额的写入返回 `507`（`storage_quota_exceeded`），但覆盖已有桶且净体积不增加时仍允许更新或缩容。
 - `WNACG_SYNC_MAX_USERS`（`--max-users`）：最大同步账号数上限（默认 `1000`；`0` 表示不限制），达到上限后新账号登录返回 `503`（`user_limit_reached`），已有账号不受影响。
+- `WNACG_SYNC_HISTORY_MAX_PER_BUCKET`（`--history-max-per-bucket`）：每个 `(sync_user_id, name)` 在 `blob_history` 中保留的普通覆盖快照上限（默认 `5`；`0` 表示禁用）。
+- `WNACG_SYNC_PRESHRINK_MAX_PER_BUCKET`（`--preshrink-max-per-bucket`）：旧密文 `>= 1024` 字节且新密文体积缩水超过 80% 时归档为 `pre_shrink`，独立保留最近快照数上限（默认 `3`；`0` 表示禁用），不会被后续普通小体积写入挤掉。
+- `WNACG_SYNC_BACKUP_RETENTION_DAYS`（`--backup-retention-days`）：内置每日 SQLite 热备保留天数（默认 `14`；`0` 表示禁用）。备份以只读 `sqlite3.Connection.backup()` 原子写入 `<WNACG_SYNC_DATA_DIR>/backups/sync-YYYYMMDD.db`（目录 `0700`、文件 `0600`），并自动清理超期旧备份。
+- `WNACG_SYNC_BACKUP_INTERVAL_SEC`（`--backup-interval-sec`）：热备后台检查周期秒数（默认 `86400`）。
 - `PUT /v1/buckets/<name>` 额外施加按用户与按 IP 的上传频率限制，触发后返回 `429`（`rate_limited`）。
+
+## 离线快照查看与恢复
+
+运维排查或需要回滚某个被误覆盖的桶时，可使用内置只读检查与离线恢复命令（仅输出匿名化的桶名、`rev`、字节数、`reason` 与时间戳，不打印密文、用户标识或 Token）：
+
+```
+python3 /opt/wnacg-sync/wnacg_sync.py inspect-history --data-dir /var/lib/wnacg-sync
+python3 /opt/wnacg-sync/wnacg_sync.py restore-history --data-dir /var/lib/wnacg-sync --history-id <ID>
+```
+
+恢复操作会先将当前桶归档为 `pre_restore`，再将指定快照写回 `blobs` 并递增 `rev`（同一事务内原子完成）。建议先停止服务或确认无并发写入后再执行离线恢复。
 
 配对短码 6 位、5 分钟、用一次。同一账号 10 分钟内最多发 5 个短码，每个 Token 10 分钟内最多试 10 次认领。认领方必须先用自己的官网登录换成 Sync Token，成功后这个 Token 并到发码设备的 `sync_user_id`。

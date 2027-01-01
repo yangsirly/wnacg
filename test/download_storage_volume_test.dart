@@ -1105,5 +1105,108 @@ void main() {
         );
       },
     );
+
+    test(
+      'Move existing commits root properties atomically in Phase 3 and preserves final target dir on post-commit error',
+      () async {
+        final internalBase = await createTempDir('post_commit_internal_');
+        final sdRoot = await createTempDir('post_commit_sd_');
+        await storage.initStorage(root: internalBase.path);
+        setMigrationSafetyMarginBytesForTest(0);
+
+        setDownloadStorageVolumesProviderForTest(
+          () async => <Map<String, dynamic>>[
+            <String, dynamic>{
+              'path': storage.dataDir.path,
+              'label': '内部存储',
+              'totalBytes': 64 * 1024 * 1024 * 1024,
+              'availableBytes': 20 * 1024 * 1024 * 1024,
+              'writable': true,
+              'isInternal': true,
+              'isRemovable': false,
+            },
+            <String, dynamic>{
+              'path': sdRoot.path,
+              'label': 'SD 卡',
+              'totalBytes': 128 * 1024 * 1024 * 1024,
+              'availableBytes': 80 * 1024 * 1024 * 1024,
+              'writable': true,
+              'isInternal': false,
+              'isRemovable': true,
+            },
+          ],
+        );
+        await initDownloadStorageLocation();
+
+        await seedDownloadedComic(
+          comicId: 706,
+          volumeRootPath: storage.dataDir.path,
+          title: 'Post-Commit Atomicity Comic',
+        );
+
+        final sdVolume = (await listDownloadStorageVolumes()).firstWhere(
+          (v) => !v.isInternal,
+        );
+
+        String? committedRootInSqlite;
+        String? committedKnownRootsInSqlite;
+
+        await expectLater(
+          switchDownloadStorageVolume(
+            target: sdVolume,
+            moveExisting: true,
+            afterDbCommitForTest: () async {
+              final rows = await storage.db.query(
+                'properties',
+                columns: const <String>['k', 'v'],
+                where: 'k IN (?, ?)',
+                whereArgs: const <Object?>[
+                  downloadStorageRootPropertyKey,
+                  downloadStorageKnownRootsPropertyKey,
+                ],
+              );
+              for (final row in rows) {
+                if (row['k'] == downloadStorageRootPropertyKey) {
+                  committedRootInSqlite = row['v'] as String?;
+                } else if (row['k'] == downloadStorageKnownRootsPropertyKey) {
+                  committedKnownRootsInSqlite = row['v'] as String?;
+                }
+              }
+              throw StateError('Simulated post-commit sync failure');
+            },
+          ),
+          throwsA(isA<DownloadStorageException>()),
+        );
+
+        // Both root properties were already committed atomically inside Phase 3.
+        expect(committedRootInSqlite, p.normalize(sdRoot.path));
+        expect(committedKnownRootsInSqlite, isNotNull);
+        expect(
+          jsonDecode(committedKnownRootsInSqlite!),
+          contains(p.normalize(sdRoot.path)),
+        );
+
+        // Rollback must NEVER delete target finalDir after DB commit.
+        final targetComicDir = Directory(
+          p.join(sdRoot.path, downloads.downloadsDirName, '706'),
+        );
+        final targetCover = File(p.join(targetComicDir.path, 'cover.png'));
+        final targetPage = File(
+          p.join(targetComicDir.path, 'pages', '000001.png'),
+        );
+        expect(await targetComicDir.exists(), isTrue);
+        expect(await targetCover.exists(), isTrue);
+        expect(await targetPage.exists(), isTrue);
+
+        // DB paths, offline resolution, and integrity check remain valid on target.
+        final resolved = await offline.resolveOfflineDownloadImage(
+          offline.buildOfflineDownloadPageUri(706, 0),
+          decodeDimensions: false,
+        );
+        expect(p.normalize(resolved.localPath), p.normalize(targetPage.path));
+        final integrity = await downloads.checkDownloadIntegrity(id: 706);
+        expect(integrity.isHealthy, isTrue);
+      },
+    );
   });
 }

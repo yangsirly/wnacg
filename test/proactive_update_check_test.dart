@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -70,6 +71,7 @@ void main() {
   });
 
   tearDown(() async {
+    resetPendingApkInstallForTest();
     appUpdateState.resetForTest();
     await closeStorage();
     if (await root.exists()) {
@@ -595,5 +597,240 @@ void main() {
         expect(matches, contains('about_auto_update_check'));
       },
     );
+
+    Future<void> waitUntil(
+      WidgetTester tester,
+      bool Function() condition, {
+      int maxAttempts = 100,
+    }) async {
+      for (var i = 0; i < maxAttempts && !condition(); i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+    }
+
+    testWidgets(
+      'openDiscoveredAppUpdate resumes pending APK install once on AppLifecycleState.resumed and cleans observer',
+      (WidgetTester tester) async {
+        final apkFile = File('${root.path}${Platform.pathSeparator}update.apk')
+          ..writeAsBytesSync(const <int>[1, 2, 3, 4], flush: true);
+        final release = _makeRelease();
+        final downloadGate = Completer<void>();
+        final service = _PendingInstallStubUpdateService(
+          release: release,
+          apkPath: apkFile.path,
+          canInstallOnResume: true,
+          downloadGate: downloadGate.future,
+        );
+        addTearDown(service.close);
+
+        await tester.pumpWidget(
+          MaterialApp(theme: lightTheme, home: const Scaffold()),
+        );
+        final flow = openDiscoveredAppUpdate(
+          tester.element(find.byType(Scaffold)),
+          release: release,
+          channel: AppChannel.stable,
+          updateServiceFactory: () => service,
+          isAndroidOverride: true,
+          startup: true,
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('立即更新'));
+        await waitUntil(tester, () => service.isDownloadStarted);
+        expect(service.isDownloadStarted, isTrue);
+        await tester.pump(const Duration(milliseconds: 50));
+        downloadGate.complete();
+        await tester.pumpAndSettle();
+        await flow;
+
+        expect(service.installCalls, <String>[apkFile.path]);
+        expect(hasPendingApkInstallForTest, isTrue);
+        expect(isPendingApkInstallObservingForTest, isTrue);
+
+        // Return from Android unknown-sources settings: resumes install once.
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await waitUntil(tester, () => service.isResumeCompleted);
+        await tester.pumpAndSettle();
+
+        expect(service.installCalls, <String>[apkFile.path, apkFile.path]);
+        expect(hasPendingApkInstallForTest, isFalse);
+        expect(isPendingApkInstallObservingForTest, isFalse);
+        expect(find.textContaining('已交给系统安装'), findsOneWidget);
+
+        // Subsequent resume must not re-trigger the installer.
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pumpAndSettle();
+
+        expect(service.installCalls, hasLength(2));
+      },
+    );
+
+    testWidgets(
+      'VersionInfo reuses unified pending install observer without double-triggering and handles denied permission cleanly',
+      (WidgetTester tester) async {
+        final apkFile = File('${root.path}${Platform.pathSeparator}about.apk')
+          ..writeAsBytesSync(const <int>[5, 6, 7, 8], flush: true);
+        final release = _makeRelease();
+        final versionGate = Completer<void>();
+        final service = _PendingInstallStubUpdateService(
+          release: release,
+          apkPath: apkFile.path,
+          canInstallOnResume: true,
+          downloadGate: versionGate.future,
+        );
+        addTearDown(service.close);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: lightTheme,
+            home: Scaffold(
+              body: VersionInfo(
+                isAndroidOverride: true,
+                updateServiceFactory: () => service,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byType(VersionInfo));
+        await waitUntil(tester, () => find.text('下载更新').evaluate().isNotEmpty);
+        expect(find.text('下载更新'), findsOneWidget);
+        await tester.tap(find.text('下载更新'));
+        await waitUntil(tester, () => service.isDownloadStarted);
+        expect(service.isDownloadStarted, isTrue);
+        await tester.pump(const Duration(milliseconds: 50));
+        versionGate.complete();
+        await tester.pumpAndSettle();
+
+        expect(service.installCalls, <String>[apkFile.path]);
+        expect(hasPendingApkInstallForTest, isTrue);
+        expect(isPendingApkInstallObservingForTest, isTrue);
+
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await waitUntil(tester, () => service.isResumeCompleted);
+        await tester.pumpAndSettle();
+
+        // Triggered exactly once on resume (no duplicate from VersionInfo).
+        expect(service.installCalls, <String>[apkFile.path, apkFile.path]);
+        expect(hasPendingApkInstallForTest, isFalse);
+        expect(isPendingApkInstallObservingForTest, isFalse);
+
+        // Permission still denied on resume gives clear feedback and cleans observer.
+        final deniedGate = Completer<void>();
+        final deniedService = _PendingInstallStubUpdateService(
+          release: release,
+          apkPath: apkFile.path,
+          canInstallOnResume: false,
+          downloadGate: deniedGate.future,
+        );
+        addTearDown(deniedService.close);
+
+        await tester.pumpWidget(
+          MaterialApp(theme: lightTheme, home: const Scaffold()),
+        );
+        final deniedFlow = openDiscoveredAppUpdate(
+          tester.element(find.byType(Scaffold)),
+          release: release,
+          channel: AppChannel.stable,
+          updateServiceFactory: () => deniedService,
+          isAndroidOverride: true,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('下载更新'));
+        await waitUntil(tester, () => deniedService.isDownloadStarted);
+        expect(deniedService.isDownloadStarted, isTrue);
+        await tester.pump(const Duration(milliseconds: 50));
+        deniedGate.complete();
+        await tester.pumpAndSettle();
+        await deniedFlow;
+
+        expect(deniedService.installCalls, <String>[apkFile.path]);
+        expect(isPendingApkInstallObservingForTest, isTrue);
+
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await waitUntil(tester, () => deniedService.isResumeCompleted);
+        await tester.pumpAndSettle();
+
+        expect(deniedService.installCalls, hasLength(1));
+        expect(hasPendingApkInstallForTest, isFalse);
+        expect(isPendingApkInstallObservingForTest, isFalse);
+        expect(find.textContaining('尚未允许安装未知应用'), findsOneWidget);
+      },
+    );
   });
+}
+
+class _PendingInstallStubUpdateService extends AppUpdateService {
+  _PendingInstallStubUpdateService({
+    required this.release,
+    required this.apkPath,
+    required this.canInstallOnResume,
+    required this.downloadGate,
+  }) : super(appChannel: AppChannel.stable);
+
+  final AppUpdateRelease release;
+  final String apkPath;
+  final bool canInstallOnResume;
+  final Future<void> downloadGate;
+  final List<String> installCalls = <String>[];
+  bool isDownloadStarted = false;
+  bool isResumeCompleted = false;
+
+  @override
+  Future<AppChannel> currentChannel() async => AppChannel.stable;
+
+  @override
+  Future<AppUpdateCheckResult> checkForUpdate() async =>
+      AppUpdateCheckResult(channel: AppChannel.stable, release: release);
+
+  @override
+  Future<AppUpdateDownloadResult> downloadOrReuseVerifiedApk(
+    AppUpdateRelease release, {
+    void Function(int received, int? total)? onProgress,
+    void Function()? onReused,
+    void Function(AppUpdateDownloadPhase phase)? onPhaseChanged,
+    AppUpdateCancelToken? cancelToken,
+  }) async {
+    isDownloadStarted = true;
+    await downloadGate;
+    return AppUpdateDownloadResult(path: apkPath, reused: false);
+  }
+
+  @override
+  Future<bool> canInstallPackages() async {
+    if (!canInstallOnResume) {
+      isResumeCompleted = true;
+    }
+    return canInstallOnResume;
+  }
+
+  @override
+  Future<AppInstallResult> installApk(String path) async {
+    installCalls.add(path);
+    if (installCalls.length == 1) {
+      return AppInstallResult.needsUnknownSourcesPermission;
+    }
+    isResumeCompleted = true;
+    return AppInstallResult.started;
+  }
 }

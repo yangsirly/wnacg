@@ -443,11 +443,19 @@ CloudSyncExported exportCloudSyncBuckets({
       properties[cloudSyncRecommendTombstonesKey],
       limits,
     );
+    final explicitClearedAt = parseRecommendExplicitClearedAt(
+      properties[cloudSyncRecommendTombstonesKey],
+    );
     if (wantsRecommend) {
       final doc = Map<String, Object?>.of(split.document);
-      final encodedTombstones = localTombstones.toBucketJson();
-      if (encodedTombstones.isNotEmpty) {
-        doc['tombstones'] = encodedTombstones;
+      if (doc.isEmpty && explicitClearedAt > 0) {
+        doc['cleared'] = true;
+        doc['clearedAt'] = explicitClearedAt;
+      } else {
+        final encodedTombstones = localTombstones.toBucketJson();
+        if (encodedTombstones.isNotEmpty) {
+          doc['tombstones'] = encodedTombstones;
+        }
       }
       buckets['recommend'] = doc;
     }
@@ -469,6 +477,12 @@ CloudSyncExported exportCloudSyncBuckets({
       buckets['recommend_folder'] = <String, Object?>{
         'v': 1,
         'styles': folderStyles,
+        if (folderStyles.isEmpty &&
+            split.document.isEmpty &&
+            explicitClearedAt > 0) ...<String, Object?>{
+          'cleared': true,
+          'clearedAt': explicitClearedAt,
+        },
       };
     }
   }
@@ -1816,13 +1830,16 @@ Map<String, Object?> _mergeListMeta(
       }
     }
     for (final entry in rightWorks.entries) {
-      if (works.containsKey(entry.key)) {
+      final rightValue = _copyMap(entry.value);
+      if (rightValue == null) {
         continue;
       }
-      final value = _copyMap(entry.value);
-      if (value != null) {
-        works[entry.key] = value;
+      final existing = works[entry.key];
+      if (existing is! Map<String, Object?>) {
+        works[entry.key] = rightValue;
+        continue;
       }
+      works[entry.key] = _mergeWorkMetaRecord(existing, rightValue);
     }
     lists[id] = <String, Object?>{
       if (batch != null && batch.isNotEmpty) 'batch': batch,
@@ -1830,6 +1847,44 @@ Map<String, Object?> _mergeListMeta(
     };
   }
   return <String, Object?>{'v': 1, 'lists': lists};
+}
+
+Map<String, Object?> _mergeWorkMetaRecord(
+  Map<String, Object?> primary,
+  Map<String, Object?> fallback,
+) {
+  final merged = Map<String, Object?>.of(primary);
+  for (final key in const <String>['c', 'h', 'd', 'b']) {
+    final current = merged[key];
+    final currentStr = current is String ? current.trim() : '';
+    if (currentStr.isEmpty) {
+      final other = fallback[key];
+      if (other is String && other.trim().isNotEmpty) {
+        merged[key] = other.trim();
+      }
+    }
+  }
+  if ((merged['p'] is! int || (merged['p'] as int) <= 0) &&
+      fallback['p'] is int &&
+      (fallback['p'] as int) > 0) {
+    merged['p'] = fallback['p'];
+  }
+  final primaryAt = _asInt(merged['at']);
+  final fallbackAt = _asInt(fallback['at']);
+  if (primaryAt <= 0 && fallbackAt > 0) {
+    merged['at'] = fallbackAt;
+  } else if (primaryAt > 0 && fallbackAt > 0 && fallbackAt < primaryAt) {
+    merged['at'] = fallbackAt;
+  }
+  final mergedTags = _unionStrings(
+    _stringList(merged['t']),
+    _stringList(fallback['t']),
+    24,
+  );
+  if (mergedTags.isNotEmpty) {
+    merged['t'] = mergedTags;
+  }
+  return merged;
 }
 
 Map<String, Object?> _copyShelfItem(Map raw) {
@@ -1840,6 +1895,14 @@ Map<String, Object?> _copyShelfItem(Map raw) {
       copy.remove('n');
     } else {
       copy['n'] = note;
+    }
+  }
+  if (copy.containsKey('c')) {
+    final cover = _clip(_string(copy['c']).trim(), 512);
+    if (cover.isEmpty || copy['rl'] != true) {
+      copy.remove('c');
+    } else {
+      copy['c'] = cover;
     }
   }
   return copy;
@@ -1881,6 +1944,11 @@ CloudSyncMergeResult _mergeShelf(
       maxChars: 24,
     );
     final title = _clip(_string(winner['t']), 120);
+    final winnerCover = _clip(_string(winner['c']).trim(), 512);
+    final other = identical(winner, b) ? a : b;
+    final cover = winnerCover.isNotEmpty
+        ? winnerCover
+        : _clip(_string(other['c']).trim(), 512);
     final note = _clip(_string(winner['n']).trim(), 500);
     final maxAt = aAt > bAt ? aAt : bAt;
     items[id] = <String, Object?>{
@@ -1888,6 +1956,7 @@ CloudSyncMergeResult _mergeShelf(
       if (winner['rl'] == true && _asInt(winner['la']) > 0)
         'la': _asInt(winner['la']),
       if (title.isNotEmpty) 't': title,
+      if (winner['rl'] == true && cover.isNotEmpty) 'c': cover,
       if (tags.isNotEmpty) 'tags': tags,
       if (note.isNotEmpty) 'n': note,
       if (maxAt > 0) 'at': maxAt,
@@ -2985,6 +3054,18 @@ class _RecommendBucketTombstones {
   };
 }
 
+/// Returns the explicit clear timestamp recorded in
+/// `recommend_tombstones_v1_<scope>`, or `0` when no explicit clear marker
+/// is present.
+int parseRecommendExplicitClearedAt(String? raw) {
+  final decoded = _tryDecodeMap(raw);
+  if (decoded == null) {
+    return 0;
+  }
+  final at = _asInt(decoded['clearedAt']);
+  return at > 0 ? at : 0;
+}
+
 _RecommendBucketTombstones _parseRecommendTombstonesFromLocal(
   String? raw,
   CloudSyncMergeLimits limits,
@@ -3044,13 +3125,19 @@ String? _materializeRecommendTombstones({
   Map<String, Object?>? folder,
 }) {
   if (_isRecommendClear(recommend)) {
-    return '';
+    final clearedAt = _asInt(recommend!['clearedAt']);
+    return jsonEncode(<String, Object?>{'v': 1, 'clearedAt': clearedAt});
   }
   final hasRecommendTombstones =
       recommend != null && recommend['tombstones'] is Map;
   final folderEntries = _folderEntryMap(folder);
   final hasFolderClears = folderEntries.values.any((e) => e.cleared);
-  if (!hasRecommendTombstones && !hasFolderClears) {
+  final existingClearedAt = parseRecommendExplicitClearedAt(currentRaw);
+  final hasNonEmptyRecommend =
+      recommend != null && _recommendHasPayload(recommend);
+  if (!hasRecommendTombstones &&
+      !hasFolderClears &&
+      !(hasNonEmptyRecommend && existingClearedAt > 0)) {
     return null;
   }
   const limits = CloudSyncMergeLimits();

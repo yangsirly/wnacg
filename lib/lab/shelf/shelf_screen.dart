@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:wnacg/backend/history.dart' show HistoryEntrySnapshot;
@@ -19,10 +18,13 @@ import 'package:wnacg/screens/components/quick_resume.dart'
         resolveComicResume;
 import 'package:wnacg/screens/components/skeleton_loader.dart'
     show ShelfListSkeleton, SkeletonContentSwitcher;
+import 'package:wnacg/screens/components/unified_comic_cover.dart'
+    show UnifiedComicCover, UnifiedCoverHydrator;
 import 'package:wnacg/screens/download_info_screen.dart';
 
 import '../share/reading_list_codec.dart';
 import '../share/reading_lists_screen.dart';
+import 'later_controller.dart' show labShelfLaterController;
 import 'shelf_models.dart';
 import 'shelf_note_sheet.dart';
 import 'shelf_repository.dart';
@@ -155,6 +157,7 @@ class ShelfScreen extends StatefulWidget {
   final BatchDownloadStatusLookup? _batchDownloadStatusLookupForTest;
   final FeedNetworkPolicy? _networkPolicyForTest;
   final DateTime Function()? _nowForTest;
+  final UnifiedCoverHydrator? _coverHydratorForTest;
 
   const ShelfScreen({
     super.key,
@@ -183,6 +186,7 @@ class ShelfScreen extends StatefulWidget {
     BatchDownloadStatusLookup? batchDownloadStatusLookupForTest,
     @visibleForTesting FeedNetworkPolicy? networkPolicyForTest,
     @visibleForTesting DateTime Function()? nowForTest,
+    @visibleForTesting UnifiedCoverHydrator? coverHydratorForTest,
   }) : assert(
          (laterOnly ? 1 : 0) +
                  (historyOnly ? 1 : 0) +
@@ -200,7 +204,8 @@ class ShelfScreen extends StatefulWidget {
        _onPushToDownloadsForTest = onPushToDownloadsForTest,
        _batchDownloadStatusLookupForTest = batchDownloadStatusLookupForTest,
        _networkPolicyForTest = networkPolicyForTest,
-       _nowForTest = nowForTest;
+       _nowForTest = nowForTest,
+       _coverHydratorForTest = coverHydratorForTest;
 
   @override
   State<ShelfScreen> createState() => _ShelfScreenState();
@@ -2390,6 +2395,29 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
                           resuming:
                               useGroupedHistory &&
                               _resumingComicId == item.comicId,
+                          coverHydrator: widget._coverHydratorForTest,
+                          enableRemoteCoverHydration:
+                              widget._repositoryForTest == null ||
+                              widget._coverHydratorForTest != null,
+                          onCoverHydrated:
+                              item.isReadLater &&
+                                  widget._repositoryForTest == null
+                              ? (hydratedUrl) {
+                                  unawaited(
+                                    labShelfLaterController
+                                        .updateCoverSnapshot(
+                                          item.comicId,
+                                          hydratedUrl,
+                                        )
+                                        .then((markers) {
+                                          if (mounted) {
+                                            _applyMarkers(markers);
+                                          }
+                                        })
+                                        .catchError((_) {}),
+                                  );
+                                }
+                              : null,
                           onActionSelected: (action) {
                             switch (action) {
                               case _ShelfCardAction.toggleReadLater:
@@ -3253,6 +3281,9 @@ class _ShelfItemCard extends StatelessWidget {
   final bool selectionMode;
   final bool selected;
   final bool reduceMotion;
+  final UnifiedCoverHydrator? coverHydrator;
+  final bool enableRemoteCoverHydration;
+  final ValueChanged<String>? onCoverHydrated;
   final ValueChanged<_ShelfCardAction> onActionSelected;
 
   const _ShelfItemCard({
@@ -3269,6 +3300,9 @@ class _ShelfItemCard extends StatelessWidget {
     this.selectionMode = false,
     this.selected = false,
     this.reduceMotion = false,
+    this.coverHydrator,
+    this.enableRemoteCoverHydration = true,
+    this.onCoverHydrated,
     required this.onActionSelected,
   });
 
@@ -3326,6 +3360,9 @@ class _ShelfItemCard extends StatelessWidget {
               item: item,
               width: thumbWidth,
               height: thumbHeight,
+              hydrator: coverHydrator,
+              enableRemoteHydration: enableRemoteCoverHydration,
+              onCoverHydrated: onCoverHydrated,
             ),
             const SizedBox(width: 10),
             Expanded(
@@ -3738,67 +3775,48 @@ class _ShelfItemCard extends StatelessWidget {
   }
 }
 
-/// Strictly offline cover renderer: uses only existing local downloaded files
-/// and falls back to a local icon placeholder. Never triggers network requests.
+/// Unified cover renderer for [ShelfScreen]: prefers local downloaded cover
+/// files (`Image.file`) when available, otherwise loads normalized online
+/// covers via [UnifiedComicCover] with bounded lazy hydration by comic ID.
 class _OfflineCoverThumbnail extends StatelessWidget {
   final ShelfItem item;
   final double width;
   final double height;
+  final UnifiedCoverHydrator? hydrator;
+  final bool enableRemoteHydration;
+  final ValueChanged<String>? onCoverHydrated;
 
   const _OfflineCoverThumbnail({
     required this.item,
     required this.width,
     required this.height,
+    this.hydrator,
+    this.enableRemoteHydration = true,
+    this.onCoverHydrated,
   });
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final hasLocalCover = item.hasLocalCover && item.localCoverPath.isNotEmpty;
-    final File? localFile = hasLocalCover ? File(item.localCoverPath) : null;
-
-    Widget child;
-    if (localFile != null) {
-      final dpr = MediaQuery.devicePixelRatioOf(context);
-      final cacheWidth = (width * dpr).round().clamp(64, 512);
-      child = Image.file(
-        localFile,
-        width: width,
-        height: height,
-        fit: BoxFit.cover,
-        cacheWidth: cacheWidth,
-        frameBuilder: (context, imageChild, frame, wasSynchronouslyLoaded) {
-          if (wasSynchronouslyLoaded || frame != null) {
-            return imageChild;
-          }
-          return _placeholder(colorScheme);
-        },
-        errorBuilder: (_, _, _) => _placeholder(colorScheme),
-      );
-    } else {
-      child = _placeholder(colorScheme);
-    }
-
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(6),
-      child: SizedBox(width: width, height: height, child: child),
-    );
-  }
-
-  Widget _placeholder(ColorScheme colorScheme) {
-    final IconData icon;
+    final IconData placeholderIcon;
     if (item.hasDownload) {
-      icon = Icons.download_done_outlined;
+      placeholderIcon = Icons.download_done_outlined;
     } else if (item.hasViewRecord) {
-      icon = Icons.menu_book_outlined;
+      placeholderIcon = Icons.menu_book_outlined;
     } else {
-      icon = Icons.bookmark_border;
+      placeholderIcon = Icons.bookmark_border;
     }
-    return DecoratedBox(
-      decoration: BoxDecoration(color: colorScheme.surfaceContainerHighest),
-      child: Center(
-        child: Icon(icon, size: 24, color: colorScheme.onSurfaceVariant),
-      ),
+    return UnifiedComicCover(
+      comicId: item.comicId,
+      coverUrl: item.coverUrl,
+      localCoverPath: item.hasLocalCover ? item.localCoverPath : '',
+      width: width,
+      height: height,
+      placeholderIcon: placeholderIcon,
+      placeholderIconSize: 24,
+      enableLocalDbLookup: false,
+      enableRemoteHydration: enableRemoteHydration,
+      hydrator: hydrator,
+      onCoverHydrated: onCoverHydrated,
     );
   }
 }

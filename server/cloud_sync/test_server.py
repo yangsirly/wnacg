@@ -177,10 +177,11 @@ class ServerTest(unittest.TestCase):
     def data_bytes(self) -> bytes:
         self.app.store.checkpoint()
         blob = b""
-        for dirpath, _, names in os.walk(self.tmp.name):
-            for name in names:
-                with open(os.path.join(dirpath, name), "rb") as handle:
-                    blob += handle.read()
+        with self.app.backup_scheduler._run_lock:
+            for dirpath, _, names in os.walk(self.tmp.name):
+                for name in names:
+                    with open(os.path.join(dirpath, name), "rb") as handle:
+                        blob += handle.read()
         return blob
 
     def assert_secret_absent(self, *values: str) -> None:
@@ -278,6 +279,85 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(payload["error"], "cross_origin")
         self.assertEqual([call["url"] for call in self.transport.calls], [users_url(ORIGIN)] * 4)
         self.assertTrue(all(call["cookie"] == SENTINEL for call in self.transport.calls))
+        self.assert_secret_absent(SENTINEL)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM tokens")[0][0], 0)
+
+    def test_custom_waf_403_429_and_5xx_are_not_misclassified_as_not_logged_in(self) -> None:
+        # Custom Cloudflare WAF 403 page without cf-mitigated or standard challenge markers.
+        self.transport.add(
+            users_url(ORIGIN),
+            403,
+            {"server": "cloudflare", "cf-ray": "a7316835ed5326db-SIN"},
+            "<!doctype html><html><head><title>403 · Access Denied</title></head>"
+            "<body><h1>ACCESS DENIED</h1><p>Blocked by WAF</p></body></html>",
+        )
+        status, payload = self.call(
+            "POST",
+            "/v1/session",
+            {"origin": ORIGIN, "cookie": SENTINEL},
+        )
+        self.assertEqual(status, 403, payload)
+        self.assertEqual(payload["error"], "cloudflare")
+
+        # HTTP 403 with an explicit login form still fails as not_logged_in.
+        self.transport.add(
+            users_url(ORIGIN),
+            403,
+            {"server": "cloudflare"},
+            logged_out_html(),
+        )
+        status, payload = self.call(
+            "POST",
+            "/v1/session",
+            {"origin": ORIGIN, "cookie": SENTINEL},
+        )
+        self.assertEqual(status, 401, payload)
+        self.assertEqual(payload["error"], "not_logged_in")
+
+        # HTTP 429 rate-limit must not report not_logged_in.
+        self.transport.add(
+            users_url(ORIGIN),
+            429,
+            {"server": "cloudflare", "retry-after": "30"},
+            "<html><body>Too Many Requests</body></html>",
+        )
+        status, payload = self.call(
+            "POST",
+            "/v1/session",
+            {"origin": ORIGIN, "cookie": SENTINEL},
+        )
+        self.assertEqual(status, 403, payload)
+        self.assertEqual(payload["error"], "cloudflare")
+
+        # Upstream 5xx must report upstream (502), not not_logged_in (401).
+        self.transport.add(
+            users_url(ORIGIN),
+            503,
+            {},
+            "<html><body>Service Temporarily Unavailable</body></html>",
+        )
+        status, payload = self.call(
+            "POST",
+            "/v1/session",
+            {"origin": ORIGIN, "cookie": SENTINEL},
+        )
+        self.assertEqual(status, 502, payload)
+        self.assertEqual(payload["error"], "upstream")
+
+        # HTTP 401 still reports not_logged_in.
+        self.transport.add(
+            users_url(ORIGIN),
+            401,
+            {},
+            "<html><body>Unauthorized</body></html>",
+        )
+        status, payload = self.call(
+            "POST",
+            "/v1/session",
+            {"origin": ORIGIN, "cookie": SENTINEL},
+        )
+        self.assertEqual(status, 401, payload)
+        self.assertEqual(payload["error"], "not_logged_in")
         self.assert_secret_absent(SENTINEL)
         self.assertEqual(self.query("SELECT COUNT(*) FROM tokens")[0][0], 0)
 
@@ -401,8 +481,8 @@ class ServerTest(unittest.TestCase):
             tables = connection.execute(
                 "SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name"
             ).fetchall()
-            names = [row[0] for row in tables]
-            self.assertEqual(names, ["blobs", "pair_codes", "tokens", "users"])
+            names = [row[0] for row in tables if not row[0].startswith("sqlite_")]
+            self.assertEqual(names, ["blob_history", "blobs", "pair_codes", "tokens", "users"])
             for name, sql in tables:
                 lowered = (sql or "").lower()
                 self.assertNotIn("cookie", lowered)
@@ -3221,6 +3301,811 @@ class StoreReaderWalTest(unittest.TestCase):
             self.store.get_blob(self.user_id, "settings")
         with self.assertRaises(sqlite3.ProgrammingError):
             self.store.authenticate(self.token, self.base_ms + 1000)
+
+
+class BlobHistoryAndBackupTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base_ms = 1_700_000_000_000
+
+    def _put(
+        self,
+        store: wnacg_sync.Store,
+        user_id: str,
+        name: str,
+        if_match: int,
+        payload: bytes,
+        moment_ms: int,
+    ) -> dict[str, Any]:
+        digest = hashlib.sha256(payload).hexdigest()
+        outcome, saved = store.put_blob(user_id, name, if_match, payload, digest, moment_ms)
+        self.assertEqual(outcome, "ok", saved)
+        assert saved is not None
+        return saved
+
+    def test_legacy_db_migration_preserves_data_and_creates_blob_history(self) -> None:
+        db_path = os.path.join(self.tmp.name, "sync.db")
+        legacy_payload = b"legacy-ciphertext-payload"
+        legacy_sha = hashlib.sha256(legacy_payload).hexdigest()
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE users (
+                    sync_user_id TEXT PRIMARY KEY,
+                    origin TEXT NOT NULL,
+                    nicename TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE tokens (
+                    token_hash TEXT PRIMARY KEY,
+                    sync_user_id TEXT NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE blobs (
+                    sync_user_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    rev INTEGER NOT NULL,
+                    ciphertext BLOB NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (sync_user_id, name)
+                );
+                CREATE TABLE pair_codes (
+                    code_hash TEXT PRIMARY KEY,
+                    sync_user_id TEXT NOT NULL,
+                    blob BLOB,
+                    expires_at INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "INSERT INTO users VALUES (?, ?, ?, ?)",
+                ("u-legacy", ORIGIN, "alice", self.base_ms),
+            )
+            conn.execute(
+                "INSERT INTO blobs VALUES (?, ?, ?, ?, ?, ?)",
+                ("u-legacy", "settings", 3, legacy_payload, legacy_sha, self.base_ms),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        store = wnacg_sync.Store(self.tmp.name)
+        self.addCleanup(store.close)
+
+        existing = store.get_blob("u-legacy", "settings")
+        self.assertIsNotNone(existing)
+        assert existing is not None
+        self.assertEqual(existing["rev"], 3)
+        self.assertEqual(existing["ciphertext"], legacy_payload)
+
+        # Updating migrated row archives the legacy blob into blob_history.
+        self._put(store, "u-legacy", "settings", 3, b"updated-after-migrate", self.base_ms + 1000)
+        rows = store._conn.execute(
+            "SELECT rev, ciphertext, reason FROM blob_history WHERE sync_user_id = ?",
+            ("u-legacy",),
+        ).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(int(rows[0]["rev"]), 3)
+        self.assertEqual(bytes(rows[0]["ciphertext"]), legacy_payload)
+        self.assertEqual(rows[0]["reason"], "overwrite")
+
+    def test_overwrite_archiving_and_pruning_keeps_latest_five(self) -> None:
+        store = wnacg_sync.Store(self.tmp.name)
+        self.addCleanup(store.close)
+        uid = store.ensure_user(ORIGIN, "alice", self.base_ms)
+        other_uid = store.ensure_user(ORIGIN, "bob", self.base_ms)
+
+        self._put(store, other_uid, "settings", 0, b"bob-v1", self.base_ms)
+        self._put(store, other_uid, "settings", 1, b"bob-v2", self.base_ms + 1)
+
+        # 1 initial insert + 7 overwrites -> revs 1..8; archived revs should be 3..7 (5 rows).
+        for rev in range(8):
+            self._put(
+                store,
+                uid,
+                "settings",
+                rev,
+                f"alice-v{rev + 1}".encode(),
+                self.base_ms + rev * 1000,
+            )
+
+        rows = store._conn.execute(
+            """
+            SELECT rev, ciphertext, reason
+            FROM blob_history
+            WHERE sync_user_id = ? AND name = 'settings'
+            ORDER BY id ASC
+            """,
+            (uid,),
+        ).fetchall()
+        self.assertEqual([int(r["rev"]) for r in rows], [3, 4, 5, 6, 7])
+        self.assertEqual([r["reason"] for r in rows], ["overwrite"] * 5)
+        self.assertEqual(bytes(rows[0]["ciphertext"]), b"alice-v3")
+        self.assertEqual(bytes(rows[-1]["ciphertext"]), b"alice-v7")
+
+        # Bob's history is unaffected.
+        bob_rows = store._conn.execute(
+            "SELECT rev FROM blob_history WHERE sync_user_id = ?",
+            (other_uid,),
+        ).fetchall()
+        self.assertEqual([int(r["rev"]) for r in bob_rows], [1])
+
+    def test_preshrink_detection_boundary_and_independent_retention(self) -> None:
+        store = wnacg_sync.Store(self.tmp.name)
+        self.addCleanup(store.close)
+        uid = store.ensure_user(ORIGIN, "alice", self.base_ms)
+
+        # Boundary: old_size < 1024 -> overwrite, not pre_shrink.
+        self._put(store, uid, "themes", 0, b"x" * 1023, self.base_ms)
+        self._put(store, uid, "themes", 1, b"y" * 10, self.base_ms + 10)
+        theme_reasons = [
+            r["reason"]
+            for r in store._conn.execute(
+                "SELECT reason FROM blob_history WHERE sync_user_id = ? AND name = 'themes'",
+                (uid,),
+            ).fetchall()
+        ]
+        self.assertEqual(theme_reasons, ["overwrite"])
+
+        # Boundary: old_size == 1024, new_size == 205 (205 >= 204.8) -> overwrite;
+        # then old_size == 1024, new_size == 204 (204 < 204.8) -> pre_shrink.
+        self._put(store, uid, "shelf", 0, b"S" * 1024, self.base_ms)
+        self._put(store, uid, "shelf", 1, b"s" * 205, self.base_ms + 10)
+        self._put(store, uid, "shelf", 2, b"S" * 1024, self.base_ms + 20)
+        self._put(store, uid, "shelf", 3, b"s" * 204, self.base_ms + 30)
+        shelf_reasons = [
+            (int(r["rev"]), r["reason"])
+            for r in store._conn.execute(
+                "SELECT rev, reason FROM blob_history WHERE sync_user_id = ? AND name = 'shelf' ORDER BY id",
+                (uid,),
+            ).fetchall()
+        ]
+        self.assertEqual(shelf_reasons, [(1, "overwrite"), (2, "overwrite"), (3, "pre_shrink")])
+
+        # Independent retention: 10 small overwrites must NEVER evict pre_shrink snapshot.
+        big_payload = b"H" * 4096
+        self._put(store, uid, "history", 0, big_payload, self.base_ms)
+        self._put(store, uid, "history", 1, b"tiny-1", self.base_ms + 100)
+        for step in range(2, 12):
+            self._put(store, uid, "history", step, f"tiny-{step}".encode(), self.base_ms + step * 100)
+
+        preshrink_rows = store._conn.execute(
+            """
+            SELECT rev, ciphertext FROM blob_history
+            WHERE sync_user_id = ? AND name = 'history' AND reason = 'pre_shrink'
+            """,
+            (uid,),
+        ).fetchall()
+        overwrite_rows = store._conn.execute(
+            """
+            SELECT rev FROM blob_history
+            WHERE sync_user_id = ? AND name = 'history' AND reason = 'overwrite'
+            ORDER BY id ASC
+            """,
+            (uid,),
+        ).fetchall()
+        self.assertEqual(len(preshrink_rows), 1)
+        self.assertEqual(int(preshrink_rows[0]["rev"]), 1)
+        self.assertEqual(bytes(preshrink_rows[0]["ciphertext"]), big_payload)
+        self.assertEqual(len(overwrite_rows), 5)
+
+        # Trigger 4 more shrink events -> only latest 3 pre_shrink snapshots retained.
+        rev = 12
+        for idx in range(4):
+            self._put(store, uid, "history", rev, bytes([65 + idx]) * 2048, self.base_ms + 5000 + idx * 20)
+            rev += 1
+            self._put(store, uid, "history", rev, b"small", self.base_ms + 5010 + idx * 20)
+            rev += 1
+        preshrink_revs = [
+            int(r["rev"])
+            for r in store._conn.execute(
+                """
+                SELECT rev FROM blob_history
+                WHERE sync_user_id = ? AND name = 'history' AND reason = 'pre_shrink'
+                ORDER BY id ASC
+                """,
+                (uid,),
+            ).fetchall()
+        ]
+        self.assertEqual(len(preshrink_revs), 3)
+        self.assertEqual(preshrink_revs, [15, 17, 19])
+
+    def test_delete_blob_archives_and_delete_user_clears_all_history(self) -> None:
+        store = wnacg_sync.Store(self.tmp.name)
+        self.addCleanup(store.close)
+        alice = store.ensure_user(ORIGIN, "alice", self.base_ms)
+        bob = store.ensure_user(ORIGIN, "bob", self.base_ms)
+        store.save_token("a" * 64, alice, self.base_ms)
+        store.create_pair(alice, self.base_ms)
+
+        self._put(store, alice, "settings", 0, b"A" * 2048, self.base_ms)
+        self._put(store, alice, "settings", 1, b"tiny", self.base_ms + 10)
+        self._put(store, bob, "settings", 0, b"B" * 2048, self.base_ms)
+        self._put(store, bob, "settings", 1, b"bob-v2", self.base_ms + 10)
+
+        # Single-bucket delete archives current row before deletion.
+        self.assertTrue(store.delete_blob(alice, "settings", self.base_ms + 20))
+        self.assertIsNone(store.get_blob(alice, "settings"))
+        self.assertFalse(store.delete_blob(alice, "settings", self.base_ms + 30))
+        alice_reasons = [
+            r["reason"]
+            for r in store._conn.execute(
+                "SELECT reason FROM blob_history WHERE sync_user_id = ? ORDER BY id",
+                (alice,),
+            ).fetchall()
+        ]
+        self.assertEqual(alice_reasons, ["pre_shrink", "delete"])
+
+        # Account deletion removes user, tokens, pair_codes, blobs, and all blob_history.
+        self.assertTrue(store.delete_user(alice))
+        self.assertFalse(store.delete_user(alice))
+        for table in ("users", "tokens", "pair_codes", "blobs", "blob_history"):
+            count = store._conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE sync_user_id = ?",
+                (alice,),
+            ).fetchone()[0]
+            self.assertEqual(count, 0, table)
+
+        # Bob's data and history remain untouched.
+        self.assertIsNotNone(store.get_blob(bob, "settings"))
+        bob_hist = store._conn.execute(
+            "SELECT COUNT(*) FROM blob_history WHERE sync_user_id = ?",
+            (bob,),
+        ).fetchone()[0]
+        self.assertEqual(bob_hist, 1)
+
+    def test_offline_inspect_and_restore_history_cli_and_store(self) -> None:
+        store = wnacg_sync.Store(self.tmp.name)
+        alice = store.ensure_user(ORIGIN, "secret-nicename", self.base_ms)
+        token = "t" * 64
+        store.save_token(token, alice, self.base_ms)
+        big = b"SECRET_CIPHERTEXT_FULL_HISTORY_" + (b"Z" * 2048)
+        small = b"SMALL_OVERWRITE"
+        self._put(store, alice, "history", 0, big, self.base_ms)
+        self._put(store, alice, "history", 1, small, self.base_ms + 5000)
+        store.close()
+
+        # Offline read-only CLI inspection must be strictly anonymized.
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = wnacg_sync.main(["inspect-history", "--data-dir", self.tmp.name])
+        self.assertEqual(rc, 0)
+        out_text = buf.getvalue()
+        self.assertNotIn(alice, out_text)
+        self.assertNotIn("secret-nicename", out_text)
+        self.assertNotIn("SECRET_CIPHERTEXT", out_text)
+        self.assertNotIn(token, out_text)
+        self.assertNotIn(hashlib.sha256(big).hexdigest(), out_text)
+
+        summary = json.loads(out_text)
+        self.assertEqual(len(summary["blobs"]), 1)
+        self.assertEqual(summary["blobs"][0]["bucket"], "history")
+        self.assertEqual(summary["blobs"][0]["rev"], 2)
+        self.assertEqual(summary["blobs"][0]["bytes"], len(small))
+        self.assertEqual(len(summary["history"]), 1)
+        hist_entry = summary["history"][0]
+        self.assertEqual(hist_entry["bucket"], "history")
+        self.assertEqual(hist_entry["rev"], 1)
+        self.assertEqual(hist_entry["bytes"], len(big))
+        self.assertEqual(hist_entry["reason"], "pre_shrink")
+
+        # Offline CLI restore: rev increments, ciphertext restored, current small row archived.
+        restore_buf = io.StringIO()
+        with mock.patch("sys.stdout", restore_buf):
+            rc = wnacg_sync.main(
+                [
+                    "restore-history",
+                    "--data-dir",
+                    self.tmp.name,
+                    "--history-id",
+                    str(hist_entry["id"]),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        restore_text = restore_buf.getvalue()
+        self.assertNotIn(alice, restore_text)
+        self.assertNotIn("SECRET_CIPHERTEXT", restore_text)
+        restored = json.loads(restore_text)
+        self.assertEqual(restored["restored_from_id"], hist_entry["id"])
+        self.assertEqual(restored["bucket"], "history")
+        self.assertEqual(restored["rev"], 3)
+        self.assertEqual(restored["bytes"], len(big))
+
+        reopened = wnacg_sync.Store(self.tmp.name)
+        self.addCleanup(reopened.close)
+        current = reopened.get_blob(alice, "history")
+        assert current is not None
+        self.assertEqual(current["rev"], 3)
+        self.assertEqual(current["ciphertext"], big)
+        self.assertEqual(current["sha256"], hashlib.sha256(big).hexdigest())
+
+        reasons = [
+            (int(r["rev"]), r["reason"], bytes(r["ciphertext"]))
+            for r in reopened._conn.execute(
+                "SELECT rev, reason, ciphertext FROM blob_history ORDER BY id ASC"
+            ).fetchall()
+        ]
+        self.assertEqual(
+            reasons,
+            [(1, "pre_shrink", big), (2, "pre_restore", small)],
+        )
+
+        # Non-existent history ID fails cleanly with exit code 2.
+        self.assertEqual(
+            wnacg_sync.main(
+                ["restore-history", "--data-dir", self.tmp.name, "--history-id", "999999"]
+            ),
+            2,
+        )
+
+    def test_builtin_daily_hot_backup_integrity_prune_and_disable(self) -> None:
+        # 2023-11-14T22:13:20Z -> 20231114
+        clock = {"now": 1_700_000_000.0}
+        backup_dir = os.path.join(self.tmp.name, "backups")
+        os.makedirs(backup_dir, exist_ok=True)
+        # Seed old backups (14 and 20 days ago -> should be pruned) and recent (5 days ago -> kept)
+        # plus an unrelated file that must never be deleted.
+        for name in (
+            "sync-20231025.db",
+            "sync-20231031.db",
+            "sync-20231109.db",
+            "notes.txt",
+        ):
+            with open(os.path.join(backup_dir, name), "wb") as handle:
+                handle.write(b"placeholder")
+
+        app = wnacg_sync.App(
+            self.tmp.name,
+            transport=ScriptedTransport(),
+            now=lambda: clock["now"],
+            backup_retention_days=14,
+            backup_interval_sec=0.05,
+            auto_start_backup=False,
+        )
+        self.addCleanup(app.close)
+        uid = app.store.ensure_user(ORIGIN, "alice", self.base_ms)
+        self._put(app.store, uid, "settings", 0, b"S" * 2048, self.base_ms)
+        self._put(app.store, uid, "settings", 1, b"small", self.base_ms + 10)
+
+        app.backup_scheduler.start()
+        today_file = os.path.join(backup_dir, "sync-20231114.db")
+        expired_files = (
+            os.path.join(backup_dir, "sync-20231025.db"),
+            os.path.join(backup_dir, "sync-20231031.db"),
+        )
+        deadline = time.time() + 5.0
+        while (
+            not os.path.exists(today_file)
+            or any(os.path.exists(path) for path in expired_files)
+        ) and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(os.path.exists(today_file))
+
+        # No lingering .tmp files.
+        entries = set(os.listdir(backup_dir))
+        self.assertFalse(any(name.endswith(".tmp") for name in entries), entries)
+        self.assertNotIn("sync-20231025.db", entries)
+        self.assertNotIn("sync-20231031.db", entries)
+        self.assertIn("sync-20231109.db", entries)
+        self.assertIn("notes.txt", entries)
+        if os.name != "nt":
+            self.assertEqual(os.stat(backup_dir).st_mode & 0o777, 0o700)
+            self.assertEqual(os.stat(today_file).st_mode & 0o777, 0o600)
+
+        # Backup passes PRAGMA integrity_check and contains both blobs and blob_history.
+        bconn = sqlite3.connect(today_file)
+        try:
+            self.assertEqual(bconn.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(bconn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0], 1)
+            self.assertEqual(bconn.execute("SELECT COUNT(*) FROM blob_history").fetchone()[0], 1)
+        finally:
+            bconn.close()
+
+        # Advance clock by 1 day -> next daily backup is created automatically.
+        clock["now"] += 86400.0
+        next_file = os.path.join(backup_dir, "sync-20231115.db")
+        deadline = time.time() + 5.0
+        while not os.path.exists(next_file) and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(os.path.exists(next_file))
+        app.close()
+
+        # Retention=0 disables built-in hot backup completely.
+        with tempfile.TemporaryDirectory() as disabled_dir:
+            disabled_app = wnacg_sync.App(
+                disabled_dir,
+                transport=ScriptedTransport(),
+                now=lambda: clock["now"],
+                backup_retention_days=0,
+                backup_interval_sec=0.05,
+            )
+            try:
+                time.sleep(0.12)
+                self.assertIsNone(disabled_app.backup_scheduler._thread)
+                self.assertFalse(os.path.exists(os.path.join(disabled_dir, "backups")))
+            finally:
+                disabled_app.close()
+
+    def test_backup_scheduler_error_isolation_and_cli_validation(self) -> None:
+        # Invalid history/backup CLI flags exit with code 2.
+        for bad_args in (
+            ["--history-max-per-bucket", "-1"],
+            ["--preshrink-max-per-bucket", "-2"],
+            ["--backup-retention-days", "-1"],
+            ["--backup-interval-sec", "0"],
+            ["--backup-interval-sec", "-5"],
+        ):
+            rc = wnacg_sync.main(["--host", "127.0.0.1", "--port", "9", "--data-dir", "unused", *bad_args])
+            self.assertEqual(rc, 2, bad_args)
+
+        # Backup errors are caught, logged without sensitive details, and shutdown is clean.
+        app = wnacg_sync.App(
+            self.tmp.name,
+            transport=ScriptedTransport(),
+            now=lambda: 1_700_000_000.0,
+            backup_retention_days=7,
+            backup_interval_sec=0.05,
+            auto_start_backup=False,
+        )
+        self.addCleanup(app.close)
+        with mock.patch.object(
+            app.store,
+            "hot_backup",
+            side_effect=OSError("simulated /secret/path failure"),
+        ):
+            app.backup_scheduler.start()
+            deadline = time.time() + 3.0
+            while app.backup_scheduler.last_error is None and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(app.backup_scheduler.last_error, "OSError")
+            log_text = app.log.text()
+            self.assertIn("BACKUP /internal/backup 500", log_text)
+            self.assertNotIn("/secret/path", log_text)
+            app.backup_scheduler.stop(timeout=2.0)
+            self.assertIsNone(app.backup_scheduler._thread)
+
+
+class OfficialMirrorCompatTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.clock = {"now": 1_700_000_000}
+        self.transport = ScriptedTransport()
+        self.app = wnacg_sync.App(
+            self.tmp.name,
+            transport=self.transport,
+            now=lambda: self.clock["now"],
+            backup_retention_days=0,
+        )
+        self.httpd = wnacg_sync.SyncHTTPServer(("127.0.0.1", 0), self.app)
+        self.port = self.httpd.server_address[1]
+        self.db = os.path.join(self.tmp.name, "sync.db")
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._stop)
+
+    def _stop(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(5)
+        self.app.close()
+
+    def _call(self, method, path, body=None, token=None, if_match=None):
+        url = f"http://127.0.0.1:{self.port}{path}"
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        request = urllib.request.Request(url, data=data, method=method)
+        request.add_header("Accept", "application/json")
+        if data is not None:
+            request.add_header("Content-Type", "application/json")
+        if token is not None:
+            request.add_header("Authorization", f"Bearer {token}")
+        if if_match is not None:
+            request.add_header("If-Match", str(if_match))
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                raw = response.read()
+                status = response.status
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read()
+                status = exc.code
+            finally:
+                exc.close()
+        return status, (json.loads(raw.decode("utf-8")) if raw else {})
+
+    def _login(self, origin: str, name: str, cookie: str = SENTINEL) -> dict[str, Any]:
+        self.transport.add(users_url(origin), 200, {}, logged_in_html(name))
+        status, payload = self._call(
+            "POST",
+            "/v1/session",
+            {"origin": origin, "cookie": cookie},
+        )
+        self.assertEqual(status, 200, payload)
+        return payload
+
+    def _seed_legacy_user(self, origin: str, nicename: str, created_at: int) -> str:
+        uid = hashlib.sha256(f"{origin}\n{nicename}".encode()).hexdigest()
+        with self.app.store._lock:
+            self.app.store._conn.execute(
+                "INSERT INTO users (sync_user_id, origin, nicename, created_at) VALUES (?, ?, ?, ?)",
+                (uid, origin, nicename, created_at),
+            )
+        return uid
+
+    def _seed_blob(self, uid: str, name: str, raw: bytes, updated_at: int) -> None:
+        digest = hashlib.sha256(raw).hexdigest()
+        outcome, _ = self.app.store.put_blob(uid, name, 0, raw, digest, updated_at)
+        self.assertEqual(outcome, "ok")
+
+    def test_official_mirror_switch_hits_populated_legacy_row_despite_empty_new_row(self) -> None:
+        # Real-world production incident: legacy wnacg.site row has blobs,
+        # while a newer empty 0-blob wnacg.buzz row already exists.
+        site_uid = self._seed_legacy_user("https://www.wnacg.site", "alice", 1_700_000_000_000)
+        buzz_empty_uid = self._seed_legacy_user(
+            "https://www.wnacg.buzz", "alice", 1_700_000_100_000
+        )
+        self.assertNotEqual(site_uid, buzz_empty_uid)
+        self._seed_blob(site_uid, "settings", b"legacy-settings-cipher", 1_700_000_050_000)
+        self._seed_blob(site_uid, "shelf", b"legacy-shelf-cipher", 1_700_000_060_000)
+
+        # Retired preset mirror user (wn01.cfd) also has blobs and an empty buzz row.
+        retired_uid = self._seed_legacy_user("https://www.wn01.cfd", "bob", 1_700_000_000_000)
+        self._seed_legacy_user("https://www.wnacg.buzz", "bob", 1_700_000_200_000)
+        self._seed_blob(retired_uid, "lists", b"retired-lists-cipher", 1_700_000_070_000)
+
+        alice_sess = self._login("https://www.wnacg.buzz", "alice")
+        self.assertEqual(alice_sess["sync_user_id"], site_uid)
+        status, settings_row = self._call("GET", "/v1/buckets/settings", token=alice_sess["token"])
+        self.assertEqual(status, 200, settings_row)
+        self.assertEqual(base64.b64decode(settings_row["ciphertext"]), b"legacy-settings-cipher")
+        status, shelf_row = self._call("GET", "/v1/buckets/shelf", token=alice_sess["token"])
+        self.assertEqual(status, 200, shelf_row)
+        self.assertEqual(base64.b64decode(shelf_row["ciphertext"]), b"legacy-shelf-cipher")
+
+        bob_sess = self._login("https://www.wnacg.buzz", "bob")
+        self.assertEqual(bob_sess["sync_user_id"], retired_uid)
+        status, lists_row = self._call("GET", "/v1/buckets/lists", token=bob_sess["token"])
+        self.assertEqual(status, 200, lists_row)
+        self.assertEqual(base64.b64decode(lists_row["ciphertext"]), b"retired-lists-cipher")
+
+    def test_official_mirror_case_insensitive_nicename_compatibility(self) -> None:
+        legacy_uid = self._seed_legacy_user("https://www.wnacg.site", "Alice", 1_700_000_000_000)
+        self._seed_blob(legacy_uid, "themes", b"alice-theme-data", 1_700_000_010_000)
+
+        sess = self._login("https://m.wnacg.buzz", "alice")
+        self.assertEqual(sess["sync_user_id"], legacy_uid)
+        status, row = self._call("GET", "/v1/buckets/themes", token=sess["token"])
+        self.assertEqual(status, 200, row)
+        self.assertEqual(base64.b64decode(row["ciphertext"]), b"alice-theme-data")
+
+    def test_new_official_mirror_user_canonical_id_and_quota_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            transport = ScriptedTransport()
+            app = wnacg_sync.App(
+                td,
+                transport=transport,
+                now=lambda: 1_700_000_000,
+                max_users=1,
+                backup_retention_days=0,
+            )
+            try:
+                for origin in (
+                    "https://www.wnacg.buzz",
+                    "https://www.wnacg.site",
+                    "https://m.wnacg05.cc",
+                ):
+                    transport.add(users_url(origin), 200, {}, logged_in_html("Charlie"))
+                first = app.open_session("https://www.wnacg.buzz", SENTINEL)
+                expected_canonical = hashlib.sha256(b"wnacg-official\ncharlie").hexdigest()
+                self.assertEqual(first["sync_user_id"], expected_canonical)
+                raw = b"charlie-settings"
+                outcome, _ = app.store.put_blob(
+                    first["sync_user_id"],
+                    "settings",
+                    0,
+                    raw,
+                    hashlib.sha256(raw).hexdigest(),
+                    1_700_000_001_000,
+                )
+                self.assertEqual(outcome, "ok")
+
+                # Switching to other official mirrors reuses the same canonical row and quota slot.
+                second = app.open_session("https://www.wnacg.site", SENTINEL)
+                third = app.open_session("https://m.wnacg05.cc", SENTINEL)
+                self.assertEqual(second["sync_user_id"], expected_canonical)
+                self.assertEqual(third["sync_user_id"], expected_canonical)
+                user_count = app.store._conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+                self.assertEqual(user_count, 1)
+                blob = app.store.get_blob(second["sync_user_id"], "settings")
+                assert blob is not None
+                self.assertEqual(blob["ciphertext"], raw)
+
+                # A genuinely new user still hits max_users=1.
+                transport.add(users_url("https://www.wnacg.buzz"), 200, {}, logged_in_html("dave"))
+                with self.assertRaises(wnacg_sync.UserLimitError):
+                    app.open_session("https://www.wnacg.buzz", SENTINEL)
+            finally:
+                app.close()
+
+    def test_official_mirror_lookup_priority_blobs_history_and_earliest(self) -> None:
+        store = self.app.store
+        # 1) Most blobs wins; tie breaks by latest blobs.updated_at, then earliest users.created_at.
+        u_one = self._seed_legacy_user("https://www.wn01.shop", "p1", 1000)
+        u_two_old = self._seed_legacy_user("https://www.wnacg.site", "p1", 2000)
+        u_two_new = self._seed_legacy_user("https://www.wnacg.buzz", "p1", 3000)
+        self._seed_blob(u_one, "settings", b"one", 9000)
+        self._seed_blob(u_two_old, "settings", b"old-1", 4000)
+        self._seed_blob(u_two_old, "shelf", b"old-2", 5000)
+        self._seed_blob(u_two_new, "settings", b"new-1", 4000)
+        self._seed_blob(u_two_new, "shelf", b"new-2", 6000)
+        self.assertEqual(store.ensure_user("https://www.wnacg.com", "p1", 10_000), u_two_new)
+
+        # Tie on blob count & max updated_at -> earliest created_at wins.
+        u_tie_early = self._seed_legacy_user("https://www.wn01.cfd", "p2", 1000)
+        u_tie_late = self._seed_legacy_user("https://www.wnacg.site", "p2", 2000)
+        self._seed_blob(u_tie_early, "settings", b"e", 5000)
+        self._seed_blob(u_tie_late, "settings", b"l", 5000)
+        self.assertEqual(store.ensure_user("https://www.wnacg.buzz", "p2", 10_000), u_tie_early)
+
+        # 2) All blobs empty, one has blob_history -> latest history wins.
+        u_empty = self._seed_legacy_user("https://www.wnacg.buzz", "p3", 1000)
+        u_hist_old = self._seed_legacy_user("https://www.wnacg.site", "p3", 2000)
+        u_hist_new = self._seed_legacy_user("https://www.wn07.ru", "p3", 3000)
+        self._seed_blob(u_hist_old, "settings", b"h1", 2100)
+        self.assertTrue(store.delete_blob(u_hist_old, "settings", 2200))
+        self._seed_blob(u_hist_new, "settings", b"h2", 3100)
+        self.assertTrue(store.delete_blob(u_hist_new, "settings", 3200))
+        self.assertEqual(store.ensure_user("https://www.wnacg.buzz", "p3", 10_000), u_hist_new)
+        self.assertNotEqual(u_empty, u_hist_new)
+
+        # 3) Multiple empty rows (0 blobs, 0 history) -> earliest created_at reused, no new row.
+        u_e1 = self._seed_legacy_user("https://www.cloudwn.shop", "p4", 1000)
+        self._seed_legacy_user("https://www.wnmanga.shop", "p4", 2000)
+        before = store._conn.execute(
+            "SELECT COUNT(*) FROM users WHERE lower(trim(nicename)) = 'p4'"
+        ).fetchone()[0]
+        self.assertEqual(store.ensure_user("https://www.wnacg.buzz", "p4", 10_000), u_e1)
+        after = store._conn.execute(
+            "SELECT COUNT(*) FROM users WHERE lower(trim(nicename)) = 'p4'"
+        ).fetchone()[0]
+        self.assertEqual(before, after)
+
+    def test_unofficial_origin_strictly_isolated_from_official_mirror_family(self) -> None:
+        official_sess = self._login("https://www.wnacg.site", "alice")
+        status, _ = self._call(
+            "PUT",
+            "/v1/buckets/settings",
+            bucket_body(b"official-secret"),
+            token=official_sess["token"],
+            if_match=0,
+        )
+        self.assertEqual(status, 200)
+
+        for third_party in (
+            "https://evil.example",
+            "https://other-site.example",
+            "https://sub.wnacg.buzz",
+            "https://wn01.evil.example",
+            "https://wn09.xyz",
+            "https://wn01.click",
+            "https://www.wn01.click",
+        ):
+            evil_sess = self._login(third_party, "alice")
+            expected_isolated = hashlib.sha256(f"{third_party}\nalice".encode()).hexdigest()
+            self.assertEqual(evil_sess["sync_user_id"], expected_isolated)
+            self.assertNotEqual(evil_sess["sync_user_id"], official_sess["sync_user_id"])
+            status, payload = self._call(
+                "GET", "/v1/buckets/settings", token=evil_sess["token"]
+            )
+            self.assertEqual(status, 404, (third_party, payload))
+
+        # Conversely, a third-party user is never matched by an official mirror login.
+        third_only = self._login("https://evil.example", "outsider")
+        self._call(
+            "PUT",
+            "/v1/buckets/settings",
+            bucket_body(b"outsider-data"),
+            token=third_only["token"],
+            if_match=0,
+        )
+        official_outsider = self._login("https://www.wnacg.buzz", "outsider")
+        self.assertNotEqual(official_outsider["sync_user_id"], third_only["sync_user_id"])
+        status, _ = self._call(
+            "GET", "/v1/buckets/settings", token=official_outsider["token"]
+        )
+        self.assertEqual(status, 404)
+
+    def test_canonical_mirror_hosts_matching_and_cli_validation(self) -> None:
+        for origin in (
+            "https://www.wnacg.buzz",
+            "https://m.wnacg.buzz",
+            "https://wnacg.buzz",
+            "https://www.wnacg.site",
+            "https://www.wnacg.com",
+            "https://www.wnacg.org",
+            "https://m.wnacg.ru",
+            "https://wnacg.cc",
+            "https://www.cloudwn.shop",
+            "https://www.wnmanga.shop",
+            "https://www.wnacg05.cc",
+            "https://www.wn01.cfd",
+            "https://www.wn01.shop",
+            "https://www.wn07.ru",
+            "https://www.wnacg01.link",
+            "https://m.wnacg02.link",
+        ):
+            self.assertTrue(site_verify.is_official_wnacg_mirror_origin(origin), origin)
+
+        for non_official in (
+            "https://evil.example",
+            "https://other-site.example",
+            "https://sub.wnacg.buzz",
+            "https://www.m.wnacg.buzz",
+            "https://wn01.evil.example",
+            "https://wn01.example",
+            "https://wn09.xyz",
+            "https://m.wn09.xyz",
+            "https://wn01.click",
+            "https://www.wn01.click",
+            "https://wnacg00.cc",
+            "http://www.wnacg.buzz",
+            "https://www.wnacg.buzz:8443",
+        ):
+            self.assertFalse(
+                site_verify.is_official_wnacg_mirror_origin(non_official), non_official
+            )
+
+        extra = site_verify.parse_canonical_mirror_hosts("extra-mirror.net,*.wnmirror.org")
+        self.assertTrue(
+            site_verify.is_official_wnacg_mirror_origin("https://extra-mirror.net", extra)
+        )
+        self.assertTrue(
+            site_verify.is_official_wnacg_mirror_origin("https://www.wnmirror.org", extra)
+        )
+        self.assertFalse(
+            site_verify.is_official_wnacg_mirror_origin("https://evil.example", extra)
+        )
+
+        # App respects canonical_mirror_hosts for cross-mirror continuity.
+        with tempfile.TemporaryDirectory() as td:
+            transport = ScriptedTransport()
+            app = wnacg_sync.App(
+                td,
+                transport=transport,
+                now=lambda: 1_700_000_000,
+                canonical_mirror_hosts="extra-mirror.net,*.wnmirror.org",
+                backup_retention_days=0,
+            )
+            try:
+                transport.add(users_url("https://www.wnacg.buzz"), 200, {}, logged_in_html("eve"))
+                transport.add(
+                    users_url("https://www.wnmirror.org"), 200, {}, logged_in_html("eve")
+                )
+                s1 = app.open_session("https://www.wnacg.buzz", SENTINEL)
+                s2 = app.open_session("https://www.wnmirror.org", SENTINEL)
+                self.assertEqual(s1["sync_user_id"], s2["sync_user_id"])
+            finally:
+                app.close()
+
+        # Invalid CLI/env value fails fast with exit code 2.
+        rc = wnacg_sync.main(
+            [
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "9",
+                "--data-dir",
+                "unused",
+                "--canonical-mirror-hosts",
+                "https://bad.example",
+            ]
+        )
+        self.assertEqual(rc, 2)
 
 
 if __name__ == "__main__":

@@ -15,7 +15,15 @@ const String labShelfMarkersPropertyKey = 'lab_shelf_markers_v1';
 const int _schemaVersion = 1;
 const int _largePayloadComputeThreshold = 128 * 1024;
 const Set<String> _knownRootKeys = <String>{'v', 'items'};
-const Set<String> _knownItemKeys = <String>{'rl', 'la', 't', 'tags', 'n', 'at'};
+const Set<String> _knownItemKeys = <String>{
+  'rl',
+  'la',
+  't',
+  'c',
+  'tags',
+  'n',
+  'at',
+};
 
 /// Category of local KV marker payload corruption or incompatibility.
 enum ShelfMarkerStorageErrorKind {
@@ -270,6 +278,7 @@ class ShelfMarkerStore {
     required int now,
     required int Function() allocateLaterAddedAt,
     String? titleSnapshot,
+    String? coverSnapshot,
   }) {
     if (readLater) {
       final addedAt = existing.readLater && existing.effectiveLaterAddedAt > 0
@@ -279,19 +288,25 @@ class ShelfMarkerStore {
       final resolvedTitle = candidateTitle.isNotEmpty
           ? candidateTitle
           : existing.titleSnapshot;
+      final candidateCover = normalizeShelfCoverSnapshot(coverSnapshot);
+      final resolvedCover = candidateCover.isNotEmpty
+          ? candidateCover
+          : existing.coverSnapshot;
       return existing.copyWith(
         readLater: true,
         laterAddedAt: addedAt,
         titleSnapshot: resolvedTitle,
+        coverSnapshot: resolvedCover,
         updatedAt: now,
       );
     }
-    // Removing clears later timestamp and title snapshot while preserving
+    // Removing clears later timestamp and title/cover snapshot while preserving
     // custom tags.
     return existing.copyWith(
       readLater: false,
       laterAddedAt: 0,
       titleSnapshot: '',
+      coverSnapshot: '',
       updatedAt: now,
     );
   }
@@ -379,6 +394,9 @@ class ShelfMarkerStore {
         titleSnapshot: !marker.readLater
             ? ''
             : normalizeShelfTitleSnapshot(marker.titleSnapshot),
+        coverSnapshot: !marker.readLater
+            ? ''
+            : normalizeShelfCoverSnapshot(marker.coverSnapshot),
         note: normalizeShelfNote(marker.note),
       );
       if (normalized.isEmpty) continue;
@@ -422,6 +440,7 @@ class ShelfMarkerStore {
     int comicId, {
     required bool Function(ShelfMarker existing) resolveTarget,
     String? titleSnapshot,
+    String? coverSnapshot,
   }) {
     return _mutationQueue.run(() async {
       final current = await _loadValidatedForWriteUnlocked();
@@ -433,6 +452,7 @@ class ShelfMarkerStore {
         readLater: target,
         now: now,
         titleSnapshot: titleSnapshot,
+        coverSnapshot: coverSnapshot,
         allocateLaterAddedAt: () =>
             _advanceLaterTimestamp(_computeLaterTimestampFloor(current)),
       );
@@ -453,23 +473,48 @@ class ShelfMarkerStore {
     int comicId,
     bool readLater, {
     String? titleSnapshot,
+    String? coverSnapshot,
   }) {
     return _mutateSingleReadLater(
       comicId,
       resolveTarget: (_) => readLater,
       titleSnapshot: titleSnapshot,
+      coverSnapshot: coverSnapshot,
     );
   }
 
   Future<ShelfLaterMutationResult> toggleReadLater(
     int comicId, {
     String? titleSnapshot,
+    String? coverSnapshot,
   }) {
     return _mutateSingleReadLater(
       comicId,
       resolveTarget: (existing) => !existing.readLater,
       titleSnapshot: titleSnapshot,
+      coverSnapshot: coverSnapshot,
     );
+  }
+
+  /// Updates the cached cover URL snapshot for an existing "稍后再看" marker
+  /// without changing its `laterAddedAt` ordering timestamp.
+  Future<Map<int, ShelfMarker>> updateCoverSnapshot(
+    int comicId,
+    String coverUrl,
+  ) {
+    final normalized = normalizeShelfCoverSnapshot(coverUrl);
+    return _mutationQueue.run(() async {
+      final current = await _loadValidatedForWriteUnlocked();
+      final existing = current[comicId];
+      if (existing == null ||
+          !existing.readLater ||
+          normalized.isEmpty ||
+          existing.coverSnapshot == normalized) {
+        return Map<int, ShelfMarker>.unmodifiable(current);
+      }
+      current[comicId] = existing.copyWith(coverSnapshot: normalized);
+      return _saveMarkersUnlocked(current);
+    });
   }
 
   /// Reverts a previous "稍后再看" toggle/set mutation without overwriting any
@@ -485,6 +530,7 @@ class ShelfMarkerStore {
         readLater: prev.readLater,
         laterAddedAt: prev.readLater ? prev.effectiveLaterAddedAt : 0,
         titleSnapshot: prev.readLater ? prev.titleSnapshot : '',
+        coverSnapshot: prev.readLater ? prev.coverSnapshot : '',
         updatedAt: _nowMs(),
       );
       if (restored.isEmpty) {
@@ -500,11 +546,13 @@ class ShelfMarkerStore {
     int comicId,
     bool readLater, {
     String? titleSnapshot,
+    String? coverSnapshot,
   }) async {
     final result = await setReadLaterDetailed(
       comicId,
       readLater,
       titleSnapshot: titleSnapshot,
+      coverSnapshot: coverSnapshot,
     );
     return result.markers;
   }
@@ -591,6 +639,7 @@ class ShelfMarkerStore {
           readLater: false,
           laterAddedAt: 0,
           titleSnapshot: '',
+          coverSnapshot: '',
           updatedAt: now,
         );
         if (updated.isNotEmpty) {
@@ -624,6 +673,7 @@ class ShelfMarkerStore {
     Iterable<int> comicIds,
     bool readLater, {
     Map<int, String> titleSnapshots = const <int, String>{},
+    Map<int, String> coverSnapshots = const <int, String>{},
   }) {
     return _mutationQueue.run(() async {
       final current = await _loadValidatedForWriteUnlocked();
@@ -662,6 +712,7 @@ class ShelfMarkerStore {
           readLater: readLater,
           now: now,
           titleSnapshot: titleSnapshots[comicId],
+          coverSnapshot: coverSnapshots[comicId],
           allocateLaterAddedAt: () {
             timestampFloor = _advanceLaterTimestamp(timestampFloor);
             return timestampFloor;
@@ -700,6 +751,7 @@ class ShelfMarkerStore {
           readLater: prev.readLater,
           laterAddedAt: prev.readLater ? prev.effectiveLaterAddedAt : 0,
           titleSnapshot: prev.readLater ? prev.titleSnapshot : '',
+          coverSnapshot: prev.readLater ? prev.coverSnapshot : '',
           updatedAt: now,
         );
         if (restored.isEmpty) {
@@ -919,6 +971,7 @@ bool _shouldOffloadEncode(Map<int, ShelfMarker> markers) {
     estimatedBytes +=
         48 +
         marker.titleSnapshot.length * 2 +
+        marker.coverSnapshot.length * 2 +
         marker.note.length * 2 +
         marker.tags.length * 24;
     if (estimatedBytes >= _largePayloadComputeThreshold) {
@@ -1072,6 +1125,12 @@ String? _validateItemMap(int comicId, Map<dynamic, dynamic> value) {
   }
   if (value.containsKey('t') && value['t'] is! String) {
     return 'Comic $comicId has non-string "t".';
+  }
+  if (value.containsKey('c')) {
+    final rawCover = value['c'];
+    if (rawCover is! String || rawCover.length > maxShelfCoverSnapshotLength) {
+      return 'Comic $comicId has invalid "c".';
+    }
   }
   if (value.containsKey('n')) {
     final rawNote = value['n'];

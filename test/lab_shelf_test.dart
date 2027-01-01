@@ -837,10 +837,11 @@ void main() {
         expect(kv.readCount, 2);
         expect(snap3.markers[101]?.tags, <String>['外部新增']);
 
-        // Verify projected columns on list load.
+        // Verify projected columns on list load (cover is included so shelf
+        // cards can render online covers consistently with reading lists).
         final dlItem = snap3.items.firstWhere((e) => e.comicId == 101);
         expect(dlItem.download?.host, isEmpty);
-        expect(dlItem.download?.cover, isEmpty);
+        expect(dlItem.download?.cover, 'https://example.invalid/dl_101.jpg');
         expect(dlItem.download?.labels, isEmpty);
         expect(dlItem.download?.coverDownload, isTrue);
         expect(dlItem.download?.coverPath, '/tmp/cover_101.jpg');
@@ -848,7 +849,7 @@ void main() {
         expect(dlItem.hasLocalCover, isTrue);
 
         final titledHistory = snap3.items.firstWhere((e) => e.comicId == 202);
-        expect(titledHistory.coverUrl, isEmpty);
+        expect(titledHistory.coverUrl, 'https://example.invalid/h_202.jpg');
         expect(titledHistory.history?.hasBrowsingMetadata, isTrue);
 
         final untitledHistory = snap3.items.firstWhere((e) => e.comicId == 303);

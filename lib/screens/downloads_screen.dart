@@ -2327,7 +2327,15 @@ class _DownloadsScreenState extends State<DownloadsScreen>
                         child: ChoiceChip(
                           key: downloadsViewModeAllKey,
                           label: Center(
-                            child: Text('全部下载 (${summary.totalCount})'),
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.center,
+                              child: Text(
+                                '全部下载 (${summary.totalCount})',
+                                maxLines: 1,
+                                softWrap: false,
+                              ),
+                            ),
                           ),
                           selected: _viewMode == DownloadListViewMode.all,
                           materialTapTargetSize: MaterialTapTargetSize.padded,
@@ -2339,7 +2347,17 @@ class _DownloadsScreenState extends State<DownloadsScreen>
                       Expanded(
                         child: ChoiceChip(
                           key: downloadsViewModeQueueKey,
-                          label: Center(child: Text('下载队列 ($queueCount)')),
+                          label: Center(
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.center,
+                              child: Text(
+                                '下载队列 ($queueCount)',
+                                maxLines: 1,
+                                softWrap: false,
+                              ),
+                            ),
+                          ),
                           selected:
                               _viewMode == DownloadListViewMode.activeQueue,
                           materialTapTargetSize: MaterialTapTargetSize.padded,

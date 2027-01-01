@@ -650,9 +650,6 @@ Future<Map<String, String>> readBackupProperties(Set<String> keys) async {
       continue;
     }
     final existing = result[key];
-    // An explicit empty value records a clear. Only a missing property may
-    // be reconstructed from the same scope's migrated rows.
-    if (existing != null && existing.trim().isEmpty) continue;
     final merged = await _mergeSqliteFeedbackIntoBackupJson(
       database,
       existing,
@@ -807,16 +804,13 @@ applyBackup({
 
         if (mergeProperties.containsKey(recommendPropertyKey)) {
           final existingRecommend = existingProperties[recommendPropertyKey];
-          if (existingRecommend != null &&
-              existingRecommend.trim().isNotEmpty) {
-            final overlaid = await _mergeSqliteFeedbackIntoBackupJson(
-              txn,
-              existingRecommend,
-              accountScope: recommendAccountScope,
-            );
-            if (overlaid != null) {
-              existingProperties[recommendPropertyKey] = overlaid;
-            }
+          final overlaid = await _mergeSqliteFeedbackIntoBackupJson(
+            txn,
+            existingRecommend,
+            accountScope: recommendAccountScope,
+          );
+          if (overlaid != null) {
+            existingProperties[recommendPropertyKey] = overlaid;
           }
         }
 
@@ -2137,6 +2131,22 @@ Future<void> deleteRecommendFolderSnapshotsForScope(String accountScope) {
   });
 }
 
+int _recommendTombstoneClearedAt(String? raw) {
+  if (raw == null || raw.trim().isEmpty) {
+    return 0;
+  }
+  try {
+    final decoded = jsonDecode(raw);
+    if (decoded is Map) {
+      final at = decoded['clearedAt'];
+      if (at is int && at > 0) {
+        return at;
+      }
+    }
+  } catch (_) {}
+  return 0;
+}
+
 Future<String?> _mergeSqliteFeedbackIntoBackupJson(
   DatabaseExecutor database,
   String? rawJson, {
@@ -2153,9 +2163,10 @@ Future<String?> _mergeSqliteFeedbackIntoBackupJson(
   if (!migrated) {
     return null;
   }
+  final isEmptyRaw = rawJson == null || rawJson.trim().isEmpty;
   final Object? decoded;
   try {
-    decoded = rawJson == null ? <String, dynamic>{} : jsonDecode(rawJson);
+    decoded = isEmptyRaw ? <String, dynamic>{} : jsonDecode(rawJson);
   } catch (_) {
     return null;
   }
@@ -2199,13 +2210,21 @@ Future<String?> _mergeSqliteFeedbackIntoBackupJson(
       if (updatedAt > 0) 'at': updatedAt,
     };
   }
-  if (rawJson == null) {
+  if (isEmptyRaw) {
     if (byStyle.isEmpty) return null;
-    // Do not infer opt-in, ownership across accounts, or override deletions.
-    final markers = await readProperties({
-      'recommend_tombstones_v1_$accountScope',
-    });
-    if (markers.values.any((value) => value.trim().isNotEmpty)) return null;
+    // Do not infer opt-in, ownership across accounts, or override explicit clears.
+    final markerRows = await database.query(
+      _propertiesTable,
+      columns: const <String>['v'],
+      where: 'k = ?',
+      whereArgs: <Object?>['recommend_tombstones_v1_$accountScope'],
+      limit: 1,
+    );
+    if (markerRows.any(
+      (row) => _recommendTombstoneClearedAt(row['v'] as String?) > 0,
+    )) {
+      return null;
+    }
     return jsonEncode({
       'v': 2,
       'enabled': false,

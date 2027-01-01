@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
+import 'package:sqflite/sqflite.dart' show ConflictAlgorithm;
 
 import 'storage.dart';
 
@@ -19,6 +20,7 @@ const String downloadStorageKnownRootsPropertyKey =
     'download_storage_known_roots';
 
 const String _downloadsSubdirName = 'downloads';
+const String _propertiesTable = 'properties';
 const String _downloadsTable = 'downloads';
 const String _downloadPagesTable = 'download_pages';
 const MethodChannel _platformChannel = MethodChannel('methods');
@@ -757,6 +759,7 @@ Future<DownloadMigrationResult> switchDownloadStorageVolume({
   void Function(DownloadMigrationProgress progress)? onProgress,
   @visibleForTesting
   Future<void> Function(File source, File destination)? copyFileForTest,
+  @visibleForTesting Future<void> Function()? afterDbCommitForTest,
 }) async {
   if (!_downloadStorageInitialized) {
     await initDownloadStorageLocation();
@@ -875,6 +878,16 @@ Future<DownloadMigrationResult> switchDownloadStorageVolume({
     );
   }
 
+  final nextRootValue = target.isInternal
+      ? ''
+      : _normalizeRootPath(target.rootPath);
+  final nextKnownRoots = Set<String>.from(_knownExternalRoots);
+  if (!target.isInternal && nextRootValue.isNotEmpty) {
+    nextKnownRoots.add(nextRootValue);
+  }
+  final nextKnownRootsJson = jsonEncode(nextKnownRoots.toList()..sort());
+  var dbCommitted = false;
+
   final runTag = DateTime.now().microsecondsSinceEpoch;
   final stagedToFinal =
       <({Directory staged, Directory finalDir, Directory? backupDir})>[];
@@ -961,7 +974,8 @@ Future<DownloadMigrationResult> switchDownloadStorageVolume({
       createdDirsForRollback.add(entry.finalDir);
     }
 
-    // Phase 3: Update SQLite cover_path and download_pages.path in one transaction.
+    // Phase 3: Update SQLite cover_path, download_pages.path, and active root
+    // properties in one atomic transaction.
     final database = db;
     await database.transaction((txn) async {
       for (final entry in pathRewrites.entries) {
@@ -1015,23 +1029,47 @@ Future<DownloadMigrationResult> switchDownloadStorageVolume({
           await batch.commit(noResult: true);
         }
       }
-    });
 
-    // Phase 4: Persist active root property.
-    await _persistActiveRoot(target);
+      await txn.insert(_propertiesTable, <String, Object?>{
+        'k': downloadStorageRootPropertyKey,
+        'v': nextRootValue,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      await txn.insert(_propertiesTable, <String, Object?>{
+        'k': downloadStorageKnownRootsPropertyKey,
+        'v': nextKnownRootsJson,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+    });
+    dbCommitted = true;
+
+    // Phase 4: Sync in-memory property cache & broadcast listeners after commit.
+    await afterDbCommitForTest?.call();
+    await writeProperties(<String, String>{
+      downloadStorageRootPropertyKey: nextRootValue,
+      downloadStorageKnownRootsPropertyKey: nextKnownRootsJson,
+    });
+    _applyActiveRootMemoryState(target, nextRootValue);
   } catch (error) {
-    // Rollback: remove any staged or moved directories created on target.
-    for (final dir in createdDirsForRollback.reversed) {
-      try {
-        if (await dir.exists()) {
-          await dir.delete(recursive: true);
-        }
-      } catch (_) {}
+    if (!dbCommitted) {
+      // Rollback: remove any staged or moved directories created on target.
+      for (final dir in createdDirsForRollback.reversed) {
+        try {
+          if (await dir.exists()) {
+            await dir.delete(recursive: true);
+          }
+        } catch (_) {}
+      }
+    } else {
+      // Phase 3 already committed the new paths and active root in SQLite;
+      // never delete target final directories and keep in-memory state aligned.
+      _applyActiveRootMemoryState(target, nextRootValue);
     }
     if (error is DownloadStorageException) {
       rethrow;
     }
-    throw DownloadStorageException('迁移下载文件失败，已回滚更改。', cause: error);
+    throw DownloadStorageException(
+      dbCommitted ? '迁移已提交但同步存储状态失败。' : '迁移下载文件失败，已回滚更改。',
+      cause: error,
+    );
   }
 
   // Phase 5: Only after DB commit + property save succeed, remove source dirs.
@@ -1081,15 +1119,27 @@ Future<void> _persistActiveRoot(DownloadStorageVolume target) async {
   final nextRootValue = target.isInternal
       ? ''
       : _normalizeRootPath(target.rootPath);
+  final nextKnownRoots = Set<String>.from(_knownExternalRoots);
+  if (!target.isInternal && nextRootValue.isNotEmpty) {
+    nextKnownRoots.add(nextRootValue);
+  }
+  await writeProperties(<String, String>{
+    downloadStorageRootPropertyKey: nextRootValue,
+    downloadStorageKnownRootsPropertyKey: jsonEncode(
+      nextKnownRoots.toList()..sort(),
+    ),
+  });
+  _applyActiveRootMemoryState(target, nextRootValue);
+}
+
+void _applyActiveRootMemoryState(
+  DownloadStorageVolume target,
+  String nextRootValue,
+) {
   if (!target.isInternal && nextRootValue.isNotEmpty) {
     _knownExternalRoots.add(nextRootValue);
     _mountedExternalRoots.add(nextRootValue);
   }
-  await writeProperty(downloadStorageRootPropertyKey, nextRootValue);
-  await writeProperty(
-    downloadStorageKnownRootsPropertyKey,
-    jsonEncode(_knownExternalRoots.toList()..sort()),
-  );
   _configuredExternalRoot = nextRootValue.isEmpty ? null : nextRootValue;
   activeDownloadVolumeMissingNotifier.value = false;
   _onDownloadStorageRootChanged?.call();

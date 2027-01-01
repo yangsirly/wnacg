@@ -6,6 +6,110 @@ import 'package:flutter/services.dart' show rootBundle;
 import 'app_update.dart';
 import 'app_update_state.dart';
 
+final _PendingApkInstallCoordinator _pendingApkInstallCoordinator =
+    _PendingApkInstallCoordinator();
+
+@visibleForTesting
+bool get hasPendingApkInstallForTest =>
+    _pendingApkInstallCoordinator.hasPending;
+
+@visibleForTesting
+bool get isPendingApkInstallObservingForTest =>
+    _pendingApkInstallCoordinator.isObserving;
+
+@visibleForTesting
+void resetPendingApkInstallForTest() => _pendingApkInstallCoordinator.clear();
+
+class _PendingApkInstallCoordinator with WidgetsBindingObserver {
+  String? _pendingPath;
+  bool _isAndroid = false;
+  AppUpdateService Function()? _serviceFactory;
+  void Function(String message)? _onMessage;
+  bool _observing = false;
+  bool _resuming = false;
+
+  bool get hasPending => _pendingPath != null;
+  bool get isObserving => _observing;
+
+  void schedule({
+    required String path,
+    required bool isAndroid,
+    AppUpdateService Function()? serviceFactory,
+    void Function(String message)? onMessage,
+  }) {
+    if (!isAndroid || path.isEmpty) {
+      clear();
+      return;
+    }
+    _pendingPath = path;
+    _isAndroid = isAndroid;
+    _serviceFactory = serviceFactory;
+    _onMessage = onMessage;
+    if (!_observing) {
+      WidgetsBinding.instance.addObserver(this);
+      _observing = true;
+    }
+  }
+
+  void clear() {
+    _pendingPath = null;
+    _isAndroid = false;
+    _serviceFactory = null;
+    _onMessage = null;
+    if (_observing) {
+      WidgetsBinding.instance.removeObserver(this);
+      _observing = false;
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _resumePendingInstall();
+    }
+  }
+
+  Future<void> _resumePendingInstall() async {
+    if (_resuming) return;
+    final path = _pendingPath;
+    final isAndroid = _isAndroid;
+    final serviceFactory = _serviceFactory;
+    final onMessage = _onMessage;
+    clear();
+    if (path == null || !isAndroid) return;
+    _resuming = true;
+    final ownsService = serviceFactory == null;
+    AppUpdateService? service;
+    try {
+      if (!await File(path).exists()) {
+        onMessage?.call('本地安装包已不存在，请重新检查更新');
+        return;
+      }
+      service = serviceFactory?.call() ?? AppUpdateService();
+      final canInstall = await service.canInstallPackages();
+      if (!canInstall) {
+        onMessage?.call('尚未允许安装未知应用，请在系统设置中开启后重试');
+        return;
+      }
+      final result = await service.installApk(path);
+      if (result == AppInstallResult.started) {
+        onMessage?.call('已复用本地安装包，已交给系统安装，请按提示确认');
+      } else {
+        onMessage?.call('尚未允许安装未知应用，请在系统设置中开启后重试');
+      }
+    } on AppUpdateException catch (error) {
+      onMessage?.call(error.message);
+    } catch (_) {
+      onMessage?.call('拉起安装失败，请稍后重试');
+    } finally {
+      _resuming = false;
+      if (ownsService) {
+        service?.close();
+      }
+    }
+  }
+}
+
 const Key appUpdateChangelogScrollKey = Key('APP_UPDATE_CHANGELOG_SCROLL');
 const Key appUpdateIgnoreButtonKey = Key('APP_UPDATE_IGNORE_BUTTON');
 
@@ -327,37 +431,41 @@ Future<void> openDiscoveredAppUpdate(
   }
   final ownsService = updateServiceFactory == null;
   final service = updateServiceFactory?.call() ?? AppUpdateService();
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  void showMessage(String message) {
+    final activeMessenger = context.mounted
+        ? ScaffoldMessenger.maybeOf(context)
+        : messenger;
+    if (activeMessenger == null || !activeMessenger.mounted) return;
+    activeMessenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
   try {
-    await _runDownloadAndInstallWithDialog(
+    final pendingPath = await _runDownloadAndInstallWithDialog(
       context,
       service: service,
       release: release,
       channel: channel,
-      onMessage: (message) {
-        if (!context.mounted) return;
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(SnackBar(content: Text(message)));
-      },
+      onMessage: showMessage,
     );
+    if (pendingPath != null) {
+      _pendingApkInstallCoordinator.schedule(
+        path: pendingPath,
+        isAndroid: isAndroid,
+        serviceFactory: updateServiceFactory,
+        onMessage: showMessage,
+      );
+    } else {
+      _pendingApkInstallCoordinator.clear();
+    }
   } on AppUpdateCancelledException catch (error) {
-    if (context.mounted) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text(error.message)));
-    }
+    showMessage(error.message);
   } on AppUpdateException catch (error) {
-    if (context.mounted) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text(error.message)));
-    }
+    showMessage(error.message);
   } catch (_) {
-    if (context.mounted) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(const SnackBar(content: Text('下载或安装更新失败，请稍后重试')));
-    }
+    showMessage('下载或安装更新失败，请稍后重试');
   } finally {
     if (ownsService) {
       service.close();
@@ -535,11 +643,10 @@ class VersionInfo extends StatefulWidget {
   State<VersionInfo> createState() => _VersionInfoState();
 }
 
-class _VersionInfoState extends State<VersionInfo> with WidgetsBindingObserver {
+class _VersionInfoState extends State<VersionInfo> {
   AppUpdateService? _updateService;
   AppUpdateCancelToken? _activeCancelToken;
   bool _checking = false;
-  String? _pendingInstallPath;
   AppChannel _channel = resolveAppChannel();
 
   bool get _isAndroid => widget.isAndroidOverride ?? Platform.isAndroid;
@@ -550,7 +657,6 @@ class _VersionInfoState extends State<VersionInfo> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
     if (_isAndroid) {
       _resolveChannel();
     }
@@ -564,40 +670,10 @@ class _VersionInfoState extends State<VersionInfo> with WidgetsBindingObserver {
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
     _activeCancelToken?.cancel();
     _activeCancelToken = null;
     _updateService?.close();
     super.dispose();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      _resumePendingInstall();
-    }
-  }
-
-  Future<void> _resumePendingInstall() async {
-    final path = _pendingInstallPath;
-    if (path == null || _checking || !_isAndroid) return;
-    _pendingInstallPath = null;
-    try {
-      if (!await File(path).exists()) return;
-      final canInstall = await _service().canInstallPackages();
-      if (!canInstall || !mounted) return;
-      final result = await _service().installApk(path);
-      if (!mounted) return;
-      if (result == AppInstallResult.started) {
-        _showMessage('已复用本地安装包，已交给系统安装，请按提示确认');
-      } else {
-        _pendingInstallPath = path;
-      }
-    } on AppUpdateException catch (error) {
-      if (mounted) _showMessage(error.message);
-    } catch (_) {
-      if (mounted) _showMessage('拉起安装失败，请稍后重试');
-    }
   }
 
   Future<void> _checkForUpdate() async {
@@ -651,6 +727,17 @@ class _VersionInfoState extends State<VersionInfo> with WidgetsBindingObserver {
     AppUpdateRelease release, {
     required AppChannel channel,
   }) async {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    void showMessageSafe(String message) {
+      if (mounted) {
+        _showMessage(message);
+      } else if (messenger != null && messenger.mounted) {
+        messenger
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(message)));
+      }
+    }
+
     final pendingPath = await _runDownloadAndInstallWithDialog(
       context,
       service: _service(),
@@ -661,11 +748,23 @@ class _VersionInfoState extends State<VersionInfo> with WidgetsBindingObserver {
         _activeCancelToken = token;
       },
     );
-    _pendingInstallPath = pendingPath;
+    if (pendingPath != null) {
+      _pendingApkInstallCoordinator.schedule(
+        path: pendingPath,
+        isAndroid: _isAndroid,
+        serviceFactory: widget.updateServiceFactory,
+        onMessage: showMessageSafe,
+      );
+    } else {
+      _pendingApkInstallCoordinator.clear();
+    }
   }
 
   void _showMessage(String message) {
-    ScaffoldMessenger.of(context)
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null || !messenger.mounted) return;
+    messenger
       ..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(content: Text(message)));
   }

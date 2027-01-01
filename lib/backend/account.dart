@@ -995,7 +995,14 @@ class AccountService {
       cookie = await _requireStoredCookie(origin);
     } on AccountException catch (e) {
       if (e.kind == AccountErrorKind.noLogin) {
+        final previousScope = _persistedAccountScopeHash;
         await clearPersistedAccountScope();
+        if (previousScope != null) {
+          await _clearSessionCheckpoints(
+            previousScope: previousScope,
+            nextScope: null,
+          );
+        }
       }
       rethrow;
     }
@@ -1008,15 +1015,29 @@ class AccountService {
       );
     } on AccountException catch (e) {
       if (e.kind == AccountErrorKind.noLogin) {
+        final previousScope = _persistedAccountScopeHash;
         await clearPersistedAccountScope();
+        if (previousScope != null) {
+          await _clearSessionCheckpoints(
+            previousScope: previousScope,
+            nextScope: null,
+          );
+        }
       }
       rethrow;
     }
     _ensurePinnedSessionCurrent();
     _cacheFor(origin).loginVerified = true;
+    final previousScope = _persistedAccountScopeHash;
     final nextScope = _deriveAccountScopeHash(verified);
     _persistedAccountScopeHash = nextScope;
     await _persistAccountScope(nextScope);
+    if (previousScope != nextScope) {
+      await _clearSessionCheckpoints(
+        previousScope: previousScope,
+        nextScope: nextScope,
+      );
+    }
     return verified.user;
   }
 
@@ -2749,6 +2770,8 @@ class AccountService {
       throw AccountException.noLogin('NO_LOGIN: NO_COOKIE');
     }
 
+    final persistedOrigin = normalizeHttpsOrigin(originUri.toString());
+    final initialEpoch = _epochOf(persistedOrigin);
     final client = _resolveClient();
     var currentUri = initialUri;
     var currentMethod = method.toUpperCase();
@@ -2925,6 +2948,14 @@ class AccountService {
         );
       }
 
+      if (currentCookie != sanitizedCookie) {
+        await _persistRotatedCookieIfCurrent(
+          origin: persistedOrigin,
+          initialEpoch: initialEpoch,
+          effectiveCookie: currentCookie,
+        );
+      }
+
       return _HttpResult(
         uri: currentUri,
         statusCode: statusCode,
@@ -2940,6 +2971,37 @@ class AccountService {
       _FavoriteListIssue.redirectOrRouteMismatch,
       tagFavoriteListIssue,
     );
+  }
+
+  Future<void> _persistRotatedCookieIfCurrent({
+    required String origin,
+    required int initialEpoch,
+    required String effectiveCookie,
+  }) async {
+    if (effectiveCookie.isEmpty) {
+      return;
+    }
+    if (_isPinDisallowedForOrigin(origin) || _epochOf(origin) != initialEpoch) {
+      return;
+    }
+    try {
+      final stored = await _store.readCookie(origin);
+      if (_isPinDisallowedForOrigin(origin) ||
+          _epochOf(origin) != initialEpoch) {
+        return;
+      }
+      if (stored == null || stored.trim().isEmpty) {
+        return;
+      }
+      final sanitizedStored = sanitizeCookieHeader(stored);
+      final sanitizedEffective = sanitizeCookieHeader(effectiveCookie);
+      if (sanitizedEffective.isEmpty || sanitizedEffective == sanitizedStored) {
+        return;
+      }
+      await _store.writeCookie(origin, sanitizedEffective);
+    } catch (_) {
+      // Best-effort cookie rotation persistence must not disrupt valid responses.
+    }
   }
 
   bool _isPinDisallowedForOrigin(String origin) {
@@ -4531,10 +4593,14 @@ _ParsedForm? _parseDeletePartitionLinkPageTask(
 
 bool _parseHttp403UnauthenticatedTask(_Http403ParseRequest request) {
   final doc = html_parser.parse(request.body);
+  if (_isChallengeDocument(doc, request.body)) {
+    return false;
+  }
   return _isUnauthenticatedDocument(
     doc,
     request.pageUri,
     originUri: request.originUri,
+    requireLoginCueForGenericPermissionPhrase: true,
   );
 }
 
@@ -5307,6 +5373,7 @@ bool _isUnauthenticatedDocument(
   dom.Document doc,
   Uri pageUri, {
   required Uri originUri,
+  bool requireLoginCueForGenericPermissionPhrase = false,
 }) {
   final hasLogout = _hasLogoutLink(doc, pageUri: pageUri, originUri: originUri);
 
@@ -5355,8 +5422,6 @@ bool _isUnauthenticatedDocument(
       '需要登录',
       '需要登入',
       '需要登錄',
-      '您没有权限',
-      '您沒有權限',
       '点击这里登录',
       '點擊這裡登錄',
       '點擊這裡登入',
@@ -5364,6 +5429,14 @@ bool _isUnauthenticatedDocument(
     for (final phrase in unauthPhrases) {
       if (bodyText.contains(phrase)) {
         return true;
+      }
+    }
+    const genericPermissionPhrases = <String>['您没有权限', '您沒有權限'];
+    if (!requireLoginCueForGenericPermissionPhrase || _hasLoginLink(doc)) {
+      for (final phrase in genericPermissionPhrases) {
+        if (bodyText.contains(phrase)) {
+          return true;
+        }
       }
     }
   }

@@ -3,11 +3,17 @@ import 'package:wnacg/backend/jm_title_query.dart';
 enum MatchConfidence { high, review, miss }
 
 class MatchHit {
-  const MatchHit({required this.id, required this.title, required this.exact});
+  const MatchHit({
+    required this.id,
+    required this.title,
+    required this.exact,
+    this.cover = '',
+  });
 
   final int id;
   final String title;
   final bool exact;
+  final String cover;
 }
 
 class TitleMatch {
@@ -125,6 +131,7 @@ TitleMatch rankSearchHits({
   required String externalTitle,
   String? author,
   required List<({int id, String title})> hits,
+  Map<int, String>? coversById,
   String Function(String text)? fold,
   String? queryOverride,
 }) {
@@ -150,7 +157,10 @@ TitleMatch rankSearchHits({
     if (exact) {
       exactCount++;
     }
-    ranked.add(MatchHit(id: hit.id, title: hit.title, exact: exact));
+    final cover = (coversById?[hit.id] ?? '').trim();
+    ranked.add(
+      MatchHit(id: hit.id, title: hit.title, exact: exact, cover: cover),
+    );
   }
   final confidence = _confidence(query, ranked, exactCount);
   return TitleMatch(

@@ -269,6 +269,7 @@ Future<({String body, Uri finalUri})> _cookieLessGetHtml({
   required Uri initialUri,
   required Set<String> allowedHosts,
   required Set<String> triedHosts,
+  required Set<String> visitedUrls,
   required String expectedId,
   required http.Client client,
   required Duration timeout,
@@ -278,9 +279,13 @@ Future<({String body, Uri finalUri})> _cookieLessGetHtml({
   for (var hop = 0; hop <= defaultJmMaxRedirects; hop++) {
     _validateAlbumUri(uri, allowedHosts, expectedId);
     if (clock.elapsed >= timeout) throw TimeoutException('JM route deadline');
-    if (triedHosts.length >= _maxHosts || !triedHosts.add(uri.host)) {
+    final host = uri.host.toLowerCase();
+    final canonicalUrl = uri.replace(host: host).toString();
+    if ((!triedHosts.contains(host) && triedHosts.length >= _maxHosts) ||
+        !visitedUrls.add(canonicalUrl)) {
       throw const JmBridgeException('JM 地址已尝试，跳过重复请求');
     }
+    triedHosts.add(host);
     final response = await sendJmHtmlRequest(client, uri, timeout - clock.elapsed);
     if (jmRedirectStatusCodes.contains(response.statusCode)) {
       discardJmResponse(response);
@@ -396,6 +401,7 @@ Future<JmAlbumMetadata> fetchJmAlbumMetadata(
   final injectedClient = client ?? _injectedJmClient;
   final effectiveClient = injectedClient ?? sharedJmHttpClient();
   final triedHosts = <String>{};
+  final visitedUrls = <String>{};
   final challengedHosts = <String>{};
   JmBridgeException? lastError;
   JmBridgeHostNotAllowedException? unsafeRedirect;
@@ -445,6 +451,7 @@ Future<JmAlbumMetadata> fetchJmAlbumMetadata(
         initialUri: Uri.https(host, '/album/$id/'),
         allowedHosts: allowed,
         triedHosts: triedHosts,
+        visitedUrls: visitedUrls,
         expectedId: id,
         client: effectiveClient,
         timeout: routeBudget,

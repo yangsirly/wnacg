@@ -625,9 +625,14 @@ void main() {
           expect(deviceB.error, isNull);
           expect(localB.properties[cloudSyncRecommendKey], contains('"77"'));
 
-          // Device A clears and disables recommend (empty property) and syncs.
+          // Device A explicitly clears and disables recommend (empty property +
+          // explicit clearedAt tombstone) and syncs.
           clockA.advance(const Duration(minutes: 1));
+          final clearAt = clockA.now().millisecondsSinceEpoch;
           localA.properties[cloudSyncRecommendKey] = '';
+          localA.properties[cloudSyncRecommendTombstonesKey] = jsonEncode(
+            <String, Object?>{'v': 1, 'clearedAt': clearAt},
+          );
           await deviceA.syncNow();
           expect(deviceA.error, isNull);
 
@@ -636,6 +641,101 @@ void main() {
           await deviceB.flushAutomatic();
           expect(deviceB.error, isNull);
           expect(localB.properties[cloudSyncRecommendKey], '');
+          expect(
+            parseRecommendExplicitClearedAt(
+              localB.properties[cloudSyncRecommendTombstonesKey],
+            ),
+            clearAt,
+          );
+        },
+      );
+
+      test(
+        'bare empty recommend property without clear tombstone never overwrites cloud and recovers on equal rev',
+        () async {
+          final server = _TwoDeviceSyncServer();
+          final clockA = _TestClock(DateTime.utc(2026, 4, 10, 12, 0));
+          final secretsA = MemoryCloudSyncSecretStore();
+          final localA = MemoryCloudSyncLocalStore();
+
+          localA.properties[cloudSyncRecommendKey] = jsonEncode(
+            <String, Object?>{
+              'v': 2,
+              'enabled': true,
+              'activeStyleId': 'default',
+              'seq': 2,
+              'at': 1000,
+              'styles': <Map<String, Object?>>[
+                <String, Object?>{
+                  'id': 'default',
+                  'name': '综合',
+                  'at': 1000,
+                  'feedback': <String, Object?>{
+                    '55': <String, Object?>{
+                      'v': 1,
+                      'tags': <String>['纯爱'],
+                      'at': 1000,
+                    },
+                  },
+                },
+              ],
+            },
+          );
+
+          final deviceA = makeController(
+            secrets: secretsA,
+            local: localA,
+            clock: clockA,
+            server: server,
+          );
+          await deviceA.load();
+          await deviceA.setServerUrl('https://sync.example');
+          await deviceA.enableWithRecoveryCode('shared-passphrase-2026');
+          await deviceA.syncNow();
+          expect(deviceA.error, isNull);
+          final cloudRev = server.buckets['recommend']!.rev;
+          expect(cloudRev, greaterThan(0));
+
+          // Simulate legacy accidental wipe: bare empty string "" with NO
+          // clearedAt tombstone while localRev == remoteRev.
+          localA.properties[cloudSyncRecommendKey] = '';
+          localA.properties.remove(cloudSyncRecommendTombstonesKey);
+          deviceA.noteLocalWrite(const <String>['recommend']);
+          clockA.advance(const Duration(minutes: 1));
+
+          // Automatic sync must NOT synthesize cleared:true to overwrite cloud,
+          // and recoverMissing must pull the remote recommend bucket back.
+          await deviceA.flushAutomatic();
+          expect(deviceA.error, isNull);
+          expect(server.buckets['recommend']!.rev, cloudRev);
+          expect(localA.properties[cloudSyncRecommendKey], contains('"55"'));
+          expect(
+            localA.properties[cloudSyncRecommendKey],
+            contains('"enabled":true'),
+          );
+
+          // Same protection under manual syncNow() with whitespace-only string.
+          localA.properties[cloudSyncRecommendKey] = '   ';
+          localA.properties.remove(cloudSyncRecommendTombstonesKey);
+          clockA.advance(const Duration(minutes: 1));
+          await deviceA.syncNow();
+          expect(deviceA.error, isNull);
+          expect(server.buckets['recommend']!.rev, cloudRev);
+          expect(localA.properties[cloudSyncRecommendKey], contains('"55"'));
+
+          // Disabled empty shell (e.g. toggling switch off without clearing)
+          // must also never synthesize a remote clear over cloud data.
+          localA.properties[cloudSyncRecommendKey] = jsonEncode(
+            <String, Object?>{'v': 1, 'enabled': false, 'at': 2000},
+          );
+          clockA.advance(const Duration(minutes: 1));
+          await deviceA.syncNow();
+          expect(deviceA.error, isNull);
+          expect(server.buckets['recommend']!.rev, cloudRev);
+          expect(
+            jsonDecode(localA.properties[cloudSyncRecommendKey]!)['enabled'],
+            isFalse,
+          );
         },
       );
 

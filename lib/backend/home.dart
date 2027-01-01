@@ -85,7 +85,7 @@ Future<HomePageResult> fetchHomePage({
 }) async {
   final response = await site.siteGet(host: host, path: '/', client: client);
   final baseUri = site.normalizeSiteHost(host);
-  return runSiteHtmlParse(
+  final result = await runSiteHtmlParse(
     _parseHomePageTask,
     _HomePageParseRequest(
       html: response.body,
@@ -94,6 +94,14 @@ Future<HomePageResult> fetchHomePage({
     ),
     html: response.body,
   );
+  for (final section in result.sections) {
+    for (final item in section.items) {
+      if (item.comic.cover.isNotEmpty) {
+        site.registerObservedSiteImageHost(item.comic.cover);
+      }
+    }
+  }
+  return result;
 }
 
 class _HomePageParseRequest {
@@ -199,8 +207,12 @@ HomePageResult parseHomePageHtml(
   }
 
   if (sections.isEmpty) {
+    sections.addAll(_parseMobileHomeSections(document, baseUri: baseUri));
+  }
+
+  if (sections.isEmpty) {
     throw site.SiteParseException(
-      'Homepage HTML is missing expected section markup (.title_sort + .bodywrap).',
+      'Homepage HTML is missing expected section markup (.title_sort + .bodywrap or mobile .imgBox/.UpdateList).',
       uri: effectiveUri,
     );
   }
@@ -262,6 +274,7 @@ HomeComicItem? _parseHomeItem(dom.Element item, {required Uri baseUri}) {
   if (cover == null) {
     return null;
   }
+  site.registerObservedSiteImageHost(cover);
 
   final title = extractComicTitle(item, picAnchor: picAnchor, img: img);
   if (title.isEmpty) {
@@ -295,6 +308,13 @@ HomeComicItem? _parseHomeItem(dom.Element item, {required Uri baseUri}) {
   required Uri baseUri,
 }) {
   final anchor = titleSort.querySelector('.r a[href]');
+  return _parseMoreLinkAnchor(anchor, baseUri: baseUri);
+}
+
+({String? morePath, String? cateId}) _parseMoreLinkAnchor(
+  dom.Element? anchor, {
+  required Uri baseUri,
+}) {
   if (anchor == null ||
       isInsideBlockedAdNode(
         anchor,
@@ -320,6 +340,245 @@ HomeComicItem? _parseHomeItem(dom.Element item, {required Uri baseUri}) {
     }
   }
   return (morePath: null, cateId: null);
+}
+
+List<HomeSection> _parseMobileHomeSections(
+  dom.Document document, {
+  required Uri baseUri,
+}) {
+  final containers = document.querySelectorAll('.imgBox, .UpdateList');
+  final sections = <HomeSection>[];
+
+  for (final container in containers) {
+    if (isInsideBlockedAdNode(
+      container,
+      extraClassTokens: _homeExtraAdClassTokens,
+    )) {
+      continue;
+    }
+
+    final rawItems = container.classes.contains('UpdateList')
+        ? container.querySelectorAll('.itemBox')
+        : container.querySelectorAll('#classify_container > li, ul.col_3_2 > li');
+    if (rawItems.isEmpty) {
+      continue;
+    }
+
+    final items = <HomeComicItem>[];
+    final seenIds = <int>{};
+    for (final rawItem in rawItems) {
+      final parsed = _parseMobileHomeItem(rawItem, baseUri: baseUri);
+      if (parsed != null && seenIds.add(parsed.comic.id)) {
+        items.add(parsed);
+      }
+    }
+    if (items.isEmpty) {
+      continue;
+    }
+
+    final header = _findMobileSectionHeader(container);
+    final moreInfo = _findMobileMoreLink(header, container, baseUri: baseUri);
+    var title = header == null
+        ? ''
+        : _extractMobileSectionTitle(header, baseUri: baseUri);
+    if (title.isEmpty) {
+      title = moreInfo.cateId == '' || sections.isEmpty ? '最新更新' : '推荐内容';
+    }
+
+    final sectionId = moreInfo.cateId == ''
+        ? 'latest'
+        : (moreInfo.cateId != null
+              ? 'cate-${moreInfo.cateId}'
+              : 'section-${sections.length}');
+
+    sections.add(
+      HomeSection(
+        id: sectionId,
+        title: title,
+        morePath: moreInfo.morePath,
+        cateId: moreInfo.cateId,
+        items: List<HomeComicItem>.unmodifiable(items),
+      ),
+    );
+  }
+
+  return sections;
+}
+
+HomeComicItem? _parseMobileHomeItem(
+  dom.Element item, {
+  required Uri baseUri,
+}) {
+  if (isInsideBlockedAdNode(item, extraClassTokens: _homeExtraAdClassTokens)) {
+    return null;
+  }
+
+  final picAnchor = item.querySelector(
+    'a.ImgA[href], .itemImg a[href], .pic_box a[href]',
+  );
+  if (picAnchor == null ||
+      isInsideBlockedAdNode(
+        picAnchor,
+        extraClassTokens: _homeExtraAdClassTokens,
+      )) {
+    return null;
+  }
+
+  final comicId = _parseComicAidFromHref(
+    picAnchor.attributes['href'],
+    baseUri: baseUri,
+  );
+  if (comicId == null) {
+    return null;
+  }
+
+  final img =
+      picAnchor.querySelector('img') ?? item.querySelector('.pic_box img');
+  if (img == null) {
+    return null;
+  }
+
+  final rawCover = extractImgSource(img);
+  if (rawCover == null) {
+    return null;
+  }
+  final cover = site.normalizeSiteImageUrl(rawCover, baseUri: baseUri);
+  if (cover == null) {
+    return null;
+  }
+  site.registerObservedSiteImageHost(cover);
+
+  var title = picAnchor.classes.contains('ImgA')
+      ? cleanHtmlText(
+          item.querySelector('a.txtA')?.text ??
+              picAnchor.querySelector('span:last-child')?.text ??
+              '',
+        )
+      : '';
+  if (title.isEmpty) {
+    title = extractComicTitle(item, picAnchor: picAnchor, img: img);
+  }
+  if (title.isEmpty) {
+    return null;
+  }
+
+  final infoEl =
+      item.querySelector('.info_col, span.info, .info') ??
+      item.querySelector('.itemTxt .txtItme:last-child');
+  final subtitle = infoEl == null ? '' : cleanHtmlText(infoEl.text);
+
+  return HomeComicItem(
+    comic: ComicSimple(id: comicId, cover: cover, title: title, favouriteId: 0),
+    subtitle: subtitle,
+  );
+}
+
+dom.Element? _findMobileSectionHeader(dom.Element container) {
+  for (final child in container.children) {
+    if (isInsideBlockedAdNode(
+      child,
+      extraClassTokens: _homeExtraAdClassTokens,
+    )) {
+      continue;
+    }
+    final tag = child.localName?.toLowerCase();
+    if (tag == 'ul' || child.classes.contains('itemBox')) {
+      break;
+    }
+    if (tag == 'h2' ||
+        tag == 'h3' ||
+        child.classes.contains('Sub_H2') ||
+        child.classes.contains('title_sort') ||
+        child.classes.contains('title') ||
+        child.classes.contains('bar') ||
+        child.classes.contains('head')) {
+      return child;
+    }
+  }
+  final prev = container.previousElementSibling;
+  if (prev != null &&
+      !isInsideBlockedAdNode(prev, extraClassTokens: _homeExtraAdClassTokens)) {
+    final tag = prev.localName?.toLowerCase();
+    if (tag == 'h2' ||
+        tag == 'h3' ||
+        prev.classes.contains('Sub_H2') ||
+        prev.classes.contains('title_sort') ||
+        prev.classes.contains('title') ||
+        prev.classes.contains('bar') ||
+        prev.classes.contains('head')) {
+      return prev;
+    }
+  }
+  return null;
+}
+
+({String? morePath, String? cateId}) _findMobileMoreLink(
+  dom.Element? header,
+  dom.Element container, {
+  required Uri baseUri,
+}) {
+  if (header != null) {
+    for (final anchor in header.querySelectorAll('a[href]')) {
+      final parsed = _parseMoreLinkAnchor(anchor, baseUri: baseUri);
+      if (parsed.morePath != null) {
+        return parsed;
+      }
+    }
+  }
+  for (final child in container.children) {
+    final tag = child.localName?.toLowerCase();
+    if (tag == 'ul' || child.classes.contains('itemBox')) {
+      continue;
+    }
+    for (final anchor in child.querySelectorAll('a[href]')) {
+      final parsed = _parseMoreLinkAnchor(anchor, baseUri: baseUri);
+      if (parsed.morePath != null) {
+        return parsed;
+      }
+    }
+  }
+  return (morePath: null, cateId: null);
+}
+
+String _extractMobileSectionTitle(
+  dom.Element header, {
+  required Uri baseUri,
+}) {
+  final dedicated = header.querySelector('.title_h2, .Title, h2, h3');
+  if (dedicated != null &&
+      !isInsideBlockedAdNode(
+        dedicated,
+        extraClassTokens: _homeExtraAdClassTokens,
+      )) {
+    final title = _extractSectionTitle(dedicated);
+    if (title.isNotEmpty) {
+      return title;
+    }
+  }
+
+  final parts = <String>[];
+  for (final node in header.nodes) {
+    if (node is dom.Element) {
+      if (isInsideBlockedAdNode(
+        node,
+        extraClassTokens: _homeExtraAdClassTokens,
+      )) {
+        continue;
+      }
+      if (node.localName?.toLowerCase() == 'a' &&
+          _parseMoreLinkAnchor(node, baseUri: baseUri).morePath != null) {
+        continue;
+      }
+      if (node.classes.contains('r') || node.classes.contains('more')) {
+        continue;
+      }
+    }
+    final text = cleanHtmlText(node.text ?? '');
+    if (text.isNotEmpty) {
+      parts.add(text);
+    }
+  }
+  return parts.join(' ').trim();
 }
 
 String _extractSectionTitle(dom.Element titleEl) {

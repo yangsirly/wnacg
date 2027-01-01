@@ -128,6 +128,7 @@ class ShelfLaterController {
       final result = await _store.toggleReadLater(
         comic.id,
         titleSnapshot: comic.title,
+        coverSnapshot: comic.cover,
       );
       _publish(result.markers);
       return result;
@@ -138,6 +139,7 @@ class ShelfLaterController {
     int comicId,
     bool readLater, {
     String? titleSnapshot,
+    String? coverSnapshot,
   }) {
     _claimFeedbackToken();
     return _guardedWrite(() async {
@@ -145,9 +147,21 @@ class ShelfLaterController {
         comicId,
         readLater,
         titleSnapshot: titleSnapshot,
+        coverSnapshot: coverSnapshot,
       );
       _publish(result.markers);
       return result;
+    });
+  }
+
+  Future<Map<int, ShelfMarker>> updateCoverSnapshot(
+    int comicId,
+    String coverUrl,
+  ) {
+    return _guardedWrite(() async {
+      final saved = await _store.updateCoverSnapshot(comicId, coverUrl);
+      _publish(saved);
+      return _markersNotifier.value;
     });
   }
 
@@ -218,6 +232,7 @@ class ShelfLaterController {
     Iterable<int> comicIds,
     bool readLater, {
     Map<int, String> titleSnapshots = const <int, String>{},
+    Map<int, String> coverSnapshots = const <int, String>{},
   }) {
     _claimFeedbackToken();
     return _guardedWrite(() async {
@@ -225,6 +240,7 @@ class ShelfLaterController {
         comicIds,
         readLater,
         titleSnapshots: titleSnapshots,
+        coverSnapshots: coverSnapshots,
       );
       _publish(result.markers);
       return result;

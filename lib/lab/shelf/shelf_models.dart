@@ -97,6 +97,10 @@ const int maxShelfTagsPerItem = 20;
 /// to "稍后再看" so it stays recognizable even without history or downloads.
 const int maxShelfTitleSnapshotLength = 120;
 
+/// Maximum length of a local cover URL snapshot saved when adding a comic to
+/// "稍后再看" so online covers can render before opening detail or downloading.
+const int maxShelfCoverSnapshotLength = 512;
+
 /// Maximum length of a per-comic local note persisted in KV.
 const int maxShelfNoteLength = 500;
 
@@ -152,6 +156,32 @@ String normalizeShelfTitleSnapshot(String? raw) {
   return cleaned.substring(0, maxShelfTitleSnapshotLength);
 }
 
+/// Normalizes a local cover URL snapshot saved for a "稍后再看" item.
+///
+/// Accepts HTTPS/HTTP URLs, protocol-relative `//...` URLs (upgraded to
+/// `https:`), and site-relative `/...` paths. Strips control characters and
+/// rejects non-web schemes or oversized values.
+String normalizeShelfCoverSnapshot(String? raw) {
+  if (raw == null) return '';
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty ||
+      _shelfTitleControlCharsRegExp.hasMatch(trimmed) ||
+      trimmed.contains('\\')) {
+    return '';
+  }
+  final normalized = trimmed.startsWith('//') ? 'https:$trimmed' : trimmed;
+  if (normalized.length > maxShelfCoverSnapshotLength) {
+    return '';
+  }
+  final lower = normalized.toLowerCase();
+  if (lower.startsWith('https://') ||
+      lower.startsWith('http://') ||
+      normalized.startsWith('/')) {
+    return normalized;
+  }
+  return '';
+}
+
 /// Trims, deduplicates (preserving first-seen order), and caps custom tags.
 List<String> normalizeShelfTags(Iterable<String> rawTags) {
   final result = <String>[];
@@ -185,15 +215,15 @@ List<String> parseShelfTagInput(String rawInput) {
 /// Minimal, non-sensitive local marker persisted in KV per comic ID.
 ///
 /// Stores `readLater` flag, `laterAddedAt` timestamp, optional minimal local
-/// title snapshot (only while `readLater == true`, cleared on removal), custom
-/// `tags`, and `updatedAt`. Never persists cover URLs, host URLs, cookies, or
-/// account data.
+/// title/cover snapshots (only while `readLater == true`, cleared on removal),
+/// custom `tags`, and `updatedAt`. Never persists cookies or account data.
 class ShelfMarker {
   final bool readLater;
   final List<String> tags;
   final int updatedAt;
   final int laterAddedAt;
   final String titleSnapshot;
+  final String coverSnapshot;
   final String note;
 
   const ShelfMarker({
@@ -202,6 +232,7 @@ class ShelfMarker {
     this.updatedAt = 0,
     this.laterAddedAt = 0,
     this.titleSnapshot = '',
+    this.coverSnapshot = '',
     this.note = '',
   });
 
@@ -222,6 +253,7 @@ class ShelfMarker {
     int? updatedAt,
     int? laterAddedAt,
     String? titleSnapshot,
+    String? coverSnapshot,
     String? note,
   }) {
     final nextReadLater = readLater ?? this.readLater;
@@ -231,6 +263,9 @@ class ShelfMarker {
     final nextTitle = !nextReadLater
         ? ''
         : normalizeShelfTitleSnapshot(titleSnapshot ?? this.titleSnapshot);
+    final nextCover = !nextReadLater
+        ? ''
+        : normalizeShelfCoverSnapshot(coverSnapshot ?? this.coverSnapshot);
     final nextNote = note == null ? this.note : normalizeShelfNote(note);
     return ShelfMarker(
       readLater: nextReadLater,
@@ -238,6 +273,7 @@ class ShelfMarker {
       updatedAt: updatedAt ?? this.updatedAt,
       laterAddedAt: nextLaterAddedAt < 0 ? 0 : nextLaterAddedAt,
       titleSnapshot: nextTitle,
+      coverSnapshot: nextCover,
       note: nextNote,
     );
   }
@@ -246,11 +282,15 @@ class ShelfMarker {
     final normalizedTitle = readLater
         ? normalizeShelfTitleSnapshot(titleSnapshot)
         : '';
+    final normalizedCover = readLater
+        ? normalizeShelfCoverSnapshot(coverSnapshot)
+        : '';
     final normalizedNote = normalizeShelfNote(note);
     return <String, Object?>{
       if (readLater) 'rl': true,
       if (readLater && laterAddedAt > 0) 'la': laterAddedAt,
       if (readLater && normalizedTitle.isNotEmpty) 't': normalizedTitle,
+      if (readLater && normalizedCover.isNotEmpty) 'c': normalizedCover,
       if (tags.isNotEmpty) 'tags': tags,
       if (normalizedNote.isNotEmpty) 'n': normalizedNote,
       if (updatedAt > 0) 'at': updatedAt,
@@ -264,6 +304,7 @@ class ShelfMarker {
       if (readLater) 'rl': true,
       if (readLater && laterAddedAt > 0) 'la': laterAddedAt,
       if (readLater && titleSnapshot.isNotEmpty) 't': titleSnapshot,
+      if (readLater && coverSnapshot.isNotEmpty) 'c': coverSnapshot,
       if (tags.isNotEmpty) 'tags': tags,
       if (note.isNotEmpty) 'n': note,
       if (updatedAt > 0) 'at': updatedAt,
@@ -283,6 +324,10 @@ class ShelfMarker {
     final title = rl && rawTitle is String
         ? normalizeShelfTitleSnapshot(rawTitle)
         : '';
+    final rawCover = json['c'];
+    final cover = rl && rawCover is String
+        ? normalizeShelfCoverSnapshot(rawCover)
+        : '';
     final rawNote = json['n'];
     final note = rawNote is String ? normalizeShelfNote(rawNote) : '';
     return ShelfMarker(
@@ -291,6 +336,7 @@ class ShelfMarker {
       updatedAt: at,
       laterAddedAt: la,
       titleSnapshot: title,
+      coverSnapshot: cover,
       note: note,
     );
   }
@@ -312,6 +358,7 @@ class ShelfMarker {
         other.updatedAt != updatedAt ||
         other.laterAddedAt != laterAddedAt ||
         other.titleSnapshot != titleSnapshot ||
+        other.coverSnapshot != coverSnapshot ||
         other.note != note ||
         other.tags.length != tags.length) {
       return false;
@@ -328,6 +375,7 @@ class ShelfMarker {
     updatedAt,
     laterAddedAt,
     titleSnapshot,
+    coverSnapshot,
     note,
     Object.hashAll(tags),
   );
@@ -728,7 +776,7 @@ List<ShelfItem> mergeShelfItems({
         ? download.cover.trim()
         : (history != null && history.cover.trim().isNotEmpty)
         ? history.cover.trim()
-        : '';
+        : marker.coverSnapshot.trim();
     final hasLocalCover =
         download != null &&
         download.coverDownload &&

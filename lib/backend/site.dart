@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection' show LinkedHashSet;
 import 'dart:convert';
 import 'dart:io' show HttpDate;
 import 'dart:typed_data' show BytesBuilder;
@@ -893,7 +894,7 @@ Future<FetchComicResult> fetchComic({
   final response = await siteGet(host: host, path: path, client: client);
   final baseUri = normalizeSiteHost(host);
   final isTagFilter = trimmedFilterName == 'tag';
-  return runSiteHtmlParse(
+  final result = await runSiteHtmlParse(
     _parseComicListTask,
     _ComicListParseRequest(
       html: response.body,
@@ -905,6 +906,8 @@ Future<FetchComicResult> fetchComic({
     ),
     html: response.body,
   );
+  _registerObservedComicCovers(result.comics);
+  return result;
 }
 
 /// Searches comics by [query] with pagination, optional [sort] (`s=`), and
@@ -951,7 +954,7 @@ Future<SearchComicResult> searchComicPage({
     client: client,
   );
   final baseUri = normalizeSiteHost(host);
-  return runSiteHtmlParse(
+  final result = await runSiteHtmlParse(
     _parseSearchComicListTask,
     _SearchComicListParseRequest(
       html: response.body,
@@ -962,6 +965,8 @@ Future<SearchComicResult> searchComicPage({
     ),
     html: response.body,
   );
+  _registerObservedComicCovers(result.page.comics);
+  return result;
 }
 
 /// Searches comics by [query] with pagination and optional [sort]/[cursor].
@@ -1022,7 +1027,7 @@ Future<FetchComicResult> rankComic({
 
   final response = await siteGet(host: host, path: path, client: client);
   final baseUri = normalizeSiteHost(host);
-  return runSiteHtmlParse(
+  final result = await runSiteHtmlParse(
     _parseComicListTask,
     _ComicListParseRequest(
       html: response.body,
@@ -1032,6 +1037,8 @@ Future<FetchComicResult> rankComic({
     ),
     html: response.body,
   );
+  _registerObservedComicCovers(result.comics);
+  return result;
 }
 
 /// Fetches comic metadata (`.uwconn`) and uploader info (`.uwuinfo`) from
@@ -1341,13 +1348,21 @@ Future<ComicDetailResult> comicDetail({
     maxPages: maxPages,
     client: client,
   );
+  final preview = _reconcileDetailPreviewMetadata(
+    parsedFirstPage.initialPreview,
+    chapterCount: chapters.comics.length,
+  );
+  if (preview.coverUrl != null) {
+    registerObservedSiteImageHost(preview.coverUrl!);
+  }
+  for (final thumb in preview.thumbnails) {
+    registerObservedSiteImageHost(thumb.url);
+  }
+  _registerObservedComicCovers(chapters.comics);
   return ComicDetailResult(
     info: parsedFirstPage.info,
     chapters: chapters,
-    preview: _reconcileDetailPreviewMetadata(
-      parsedFirstPage.initialPreview,
-      chapterCount: chapters.comics.length,
-    ),
+    preview: preview,
   );
 }
 
@@ -1385,7 +1400,7 @@ Future<FetchComicResult> comicChapters({
     ),
     html: firstResponse.body,
   );
-  return _resolveComicChaptersFromFirstPage(
+  final chapters = await _resolveComicChaptersFromFirstPage(
     host: host,
     id: id,
     firstPage: parsedFirstPage.firstPageChapters,
@@ -1395,6 +1410,8 @@ Future<FetchComicResult> comicChapters({
     maxPages: maxPages,
     client: client,
   );
+  _registerObservedComicCovers(chapters.comics);
+  return chapters;
 }
 
 Future<FetchComicResult> _resolveComicChaptersFromFirstPage({
@@ -2130,6 +2147,7 @@ ComicPagesResult parseComicPagesScript(
     if (normalized == null) {
       continue;
     }
+    registerObservedSiteImageHost(normalized);
 
     pages.add(ComicPage(caption: caption, url: normalized));
   }
@@ -2172,6 +2190,7 @@ ComicPagesResult parseComicGalleryScript(
     if (normalized == null || _isGalleryPromoAsset(normalized)) {
       continue;
     }
+    registerObservedSiteImageHost(normalized);
     pages.add(ComicPage(caption: cleanHtmlText(entry.caption), url: normalized));
   }
 
@@ -2358,6 +2377,7 @@ ComicSimple? _parseComicListItem(
   if (cover == null) {
     return null;
   }
+  registerObservedSiteImageHost(cover);
 
   final title = mobile && picAnchor.classes.contains('ImgA')
       ? cleanHtmlText(
@@ -2425,6 +2445,7 @@ ComicSimple? _parseChapterGalleryItem(
     if (normalized == null) {
       return null;
     }
+    registerObservedSiteImageHost(normalized);
     cover = normalized;
   }
 
@@ -2501,7 +2522,11 @@ ComicSimple? _parseChapterAnchor(
   if (img != null) {
     final rawCover = extractImgSource(img);
     if (rawCover != null) {
-      cover = normalizeSiteImageUrl(rawCover, baseUri: baseUri) ?? '';
+      final normalized = normalizeSiteImageUrl(rawCover, baseUri: baseUri);
+      if (normalized != null) {
+        registerObservedSiteImageHost(normalized);
+        cover = normalized;
+      }
     }
   }
 
@@ -2721,14 +2746,17 @@ bool _hasRecognizedListContainer(
 }) {
   if (document.querySelector('.gallary_wrap') != null ||
       document.querySelector('ul.cc') != null ||
-      document.querySelector('.paginator') != null) {
+      document.querySelector('.paginator') != null ||
+      document.querySelector(
+            '.imgBox #classify_container, .imgBox ul.col_3_2, .UpdateList',
+          ) !=
+          null) {
     return true;
   }
   if (isSearchPage &&
       (document.querySelector('form[action*="/search"]') != null ||
           document.querySelector('.search_box') != null ||
-          document.querySelector('.result_msg, .imgBox #classify_container') !=
-              null)) {
+          document.querySelector('.result_msg') != null)) {
     return true;
   }
   return false;

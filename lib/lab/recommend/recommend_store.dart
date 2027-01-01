@@ -366,7 +366,7 @@ class RecommendStore {
     String raw;
     try {
       raw = await _kv.read(storageKey);
-      if (raw.isEmpty && _useSqliteTables) {
+      if (raw.trim().isEmpty && _useSqliteTables) {
         raw =
             (await storage.readBackupProperties({storageKey}))[storageKey] ??
             '';
@@ -822,9 +822,19 @@ class RecommendStore {
       rethrow;
     }
     if (payload.isEmpty || cacheState == null) {
+      if (payload.isNotEmpty) {
+        await _updateTombstonesUnlocked(
+          currentAccountScope,
+          (t) => t.clearExplicitClear(),
+        );
+      }
       _clearCachedSnapshot();
       return;
     }
+    await _updateTombstonesUnlocked(
+      currentAccountScope,
+      (t) => t.clearExplicitClear(),
+    );
     _cachedRaw = payload;
     _cachedStorageKey = storageKey;
     _cachedDb = currentDb;
@@ -1649,13 +1659,17 @@ class RecommendStore {
       }
       _clearCachedSnapshot();
       await _kv.write(storageKey, '');
+      final rawNowMs = _nowMs();
+      final clearTombstone = _RecommendTombstones(
+        clearedAtMs: rawNowMs > 0 ? rawNowMs : 1,
+      );
       try {
-        final tombstonesKey = _tombstonesKey(accountScope);
-        if ((await _kv.read(tombstonesKey)).isNotEmpty) {
-          await _kv.write(tombstonesKey, '');
-        }
+        await _kv.write(
+          _tombstonesKey(accountScope),
+          clearTombstone.toJsonString(),
+        );
       } catch (_) {
-        // Best-effort tombstone cleanup.
+        // Best-effort clear tombstone persistence.
       }
       return RecommendStoredState.disabledEmpty;
     });
@@ -3226,6 +3240,7 @@ class _RecommendTombstones {
   final Map<String, Map<String, int>> removedOrdTagsAtByStyle;
   final Map<String, Map<String, int>> removedExcTagsAtByStyle;
   final Map<String, int> folderClearedAtByStyle;
+  final int clearedAtMs;
 
   const _RecommendTombstones({
     this.retractedFeedbackByStyle = const <String, List<int>>{},
@@ -3236,6 +3251,7 @@ class _RecommendTombstones {
     this.removedOrdTagsAtByStyle = const <String, Map<String, int>>{},
     this.removedExcTagsAtByStyle = const <String, Map<String, int>>{},
     this.folderClearedAtByStyle = const <String, int>{},
+    this.clearedAtMs = 0,
   });
 
   static const _RecommendTombstones empty = _RecommendTombstones();
@@ -3248,7 +3264,24 @@ class _RecommendTombstones {
       deletedStyleNamesLower.isEmpty &&
       removedOrdTagsAtByStyle.isEmpty &&
       removedExcTagsAtByStyle.isEmpty &&
-      folderClearedAtByStyle.isEmpty;
+      folderClearedAtByStyle.isEmpty &&
+      clearedAtMs <= 0;
+
+  _RecommendTombstones clearExplicitClear() {
+    if (clearedAtMs <= 0) {
+      return this;
+    }
+    return _RecommendTombstones(
+      retractedFeedbackByStyle: retractedFeedbackByStyle,
+      retractedFeedbackAtByStyle: retractedFeedbackAtByStyle,
+      deletedStyleIds: deletedStyleIds,
+      deletedStyleAtById: deletedStyleAtById,
+      deletedStyleNamesLower: deletedStyleNamesLower,
+      removedOrdTagsAtByStyle: removedOrdTagsAtByStyle,
+      removedExcTagsAtByStyle: removedExcTagsAtByStyle,
+      folderClearedAtByStyle: folderClearedAtByStyle,
+    );
+  }
 
   bool isStyleDeleted({required String styleId, required String styleName}) {
     if (styleId.isNotEmpty &&
@@ -3623,6 +3656,7 @@ class _RecommendTombstones {
       if (removedOrdTagsAtByStyle.isNotEmpty) 'ordAt': removedOrdTagsAtByStyle,
       if (removedExcTagsAtByStyle.isNotEmpty) 'excAt': removedExcTagsAtByStyle,
       if (folderClearedAtByStyle.isNotEmpty) 'fclrAt': folderClearedAtByStyle,
+      if (clearedAtMs > 0) 'clearedAt': clearedAtMs,
     });
   }
 
@@ -3796,6 +3830,10 @@ class _RecommendTombstones {
       }
       _trimStringStampMap(fclrAt, _maxRecommendTombstoneStyles);
     }
+    final rawClearedAt = decoded['clearedAt'];
+    final clearedAtMs = rawClearedAt is int && rawClearedAt > 0
+        ? rawClearedAt
+        : 0;
     if (byStyle.isEmpty &&
         fbAtByStyle.isEmpty &&
         sids.isEmpty &&
@@ -3803,7 +3841,8 @@ class _RecommendTombstones {
         snames.isEmpty &&
         ordAt.isEmpty &&
         excAt.isEmpty &&
-        fclrAt.isEmpty) {
+        fclrAt.isEmpty &&
+        clearedAtMs <= 0) {
       return empty;
     }
     return _RecommendTombstones(
@@ -3817,6 +3856,7 @@ class _RecommendTombstones {
       removedOrdTagsAtByStyle: ordAt,
       removedExcTagsAtByStyle: excAt,
       folderClearedAtByStyle: Map<String, int>.unmodifiable(fclrAt),
+      clearedAtMs: clearedAtMs,
     );
   }
 }

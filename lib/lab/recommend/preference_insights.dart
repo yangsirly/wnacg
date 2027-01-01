@@ -1268,20 +1268,16 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
       fontWeight: FontWeight.w400,
     );
     final feedbackTabLabel = validFeedbackCount > 0
-        ? '反馈记录（$validFeedbackCount）'
+        ? '反馈记录 ($validFeedbackCount)'
         : '反馈记录';
     final hiddenCount = _discoveryState.dismissedOrder.length;
-    final hiddenTabLabel = hiddenCount > 0 ? '已隐藏（$hiddenCount）' : '已隐藏';
+    final hiddenTabLabel = hiddenCount > 0 ? '已隐藏 ($hiddenCount)' : '已隐藏';
     final tabHeight = _measureTabHeight(
       context,
       labels: <String>['标签偏好', feedbackTabLabel, hiddenTabLabel],
       labelStyle: DefaultTextStyle.of(
         context,
       ).style.merge(theme.textTheme.titleSmall).merge(tabLabelStyle),
-      maxWidth: math.max(
-        1.0,
-        (screenWidth - MediaQuery.paddingOf(context).horizontal) / 3 - 20.0,
-      ),
     );
     const titleText = Text(
       '偏好分析',
@@ -1317,7 +1313,7 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
           controller: _tabController,
           labelColor: cs.onSurface,
           unselectedLabelColor: cs.onSurfaceVariant,
-          labelPadding: const EdgeInsets.symmetric(horizontal: 12),
+          labelPadding: const EdgeInsets.symmetric(horizontal: 6),
           labelStyle: tabLabelStyle,
           unselectedLabelStyle: tabUnselectedLabelStyle,
           indicatorColor: cs.onSurface,
@@ -1332,28 +1328,43 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
             Tab(
               key: preferenceInsightsTagsTabKey,
               height: tabHeight,
-              child: const Text(
-                '标签偏好',
-                softWrap: true,
-                textAlign: TextAlign.center,
+              child: const FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.center,
+                child: Text(
+                  '标签偏好',
+                  maxLines: 1,
+                  softWrap: false,
+                  textAlign: TextAlign.center,
+                ),
               ),
             ),
             Tab(
               key: preferenceInsightsFeedbackTabKey,
               height: tabHeight,
-              child: Text(
-                feedbackTabLabel,
-                softWrap: true,
-                textAlign: TextAlign.center,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.center,
+                child: Text(
+                  feedbackTabLabel,
+                  maxLines: 1,
+                  softWrap: false,
+                  textAlign: TextAlign.center,
+                ),
               ),
             ),
             Tab(
               key: preferenceInsightsHiddenTabKey,
               height: tabHeight,
-              child: Text(
-                hiddenTabLabel,
-                softWrap: true,
-                textAlign: TextAlign.center,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.center,
+                child: Text(
+                  hiddenTabLabel,
+                  maxLines: 1,
+                  softWrap: false,
+                  textAlign: TextAlign.center,
+                ),
               ),
             ),
           ],
@@ -1367,7 +1378,6 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
     BuildContext context, {
     required List<String> labels,
     required TextStyle labelStyle,
-    required double maxWidth,
   }) {
     final textScaler = MediaQuery.textScalerOf(context);
     final textDirection = Directionality.of(context);
@@ -1379,8 +1389,9 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
         textDirection: textDirection,
         textScaler: textScaler,
         textAlign: TextAlign.center,
+        maxLines: 1,
         locale: locale,
-      )..layout(maxWidth: maxWidth);
+      )..layout();
       if (painter.height > maxHeight) {
         maxHeight = painter.height;
       }

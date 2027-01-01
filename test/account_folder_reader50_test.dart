@@ -179,7 +179,7 @@ void main() {
       );
       expect((await reader(1)).comics.single.id, 5001);
       expect((await reader(2)).comics.single.id, 5002);
-      expect(store.entries[_origin], 'MPIC_AUTH=synth_50');
+      expect(store.entries[_origin], 'MPIC_AUTH=rotated');
     });
   }
 

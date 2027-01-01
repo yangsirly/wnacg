@@ -21,13 +21,17 @@ import io
 import ipaddress
 import json
 import os
+import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 import urllib.parse
+from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import cast
+from pathlib import Path
+from typing import Any, cast
 
 import site_verify
 
@@ -35,8 +39,16 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 DEFAULT_TRUSTED_PROXIES = "127.0.0.1,::1"
 DEFAULT_ALLOWED_ORIGINS = ""
+DEFAULT_CANONICAL_MIRROR_HOSTS = ""
 DEFAULT_MAX_DB_BYTES = 512 * 1024 * 1024
 DEFAULT_MAX_USERS = 1000
+DEFAULT_HISTORY_MAX_PER_BUCKET = 5
+DEFAULT_PRESHRINK_MAX_PER_BUCKET = 3
+PRESHRINK_MIN_OLD_BYTES = 1024
+DEFAULT_BACKUP_RETENTION_DAYS = 14
+DEFAULT_BACKUP_INTERVAL_SEC = 86400
+BACKUP_POLL_MAX_SECONDS = 3600
+_BACKUP_NAME_RE = re.compile(r"^sync-(\d{8})\.db$")
 TOKEN_BYTES = 32
 TOKEN_TTL_SECONDS = 90 * 24 * 60 * 60
 TOKEN_REFRESH_INTERVAL_SECONDS = 24 * 60 * 60
@@ -88,6 +100,7 @@ BUCKETS = (
 )
 BUCKET_SET = set(BUCKETS)
 _RETIRED_FALLBACK_NICENAME = "已登录用户"
+_OFFICIAL_MIRROR_CANONICAL_SCOPE = "wnacg-official"
 
 VERIFY_STATUS = {
     "bad_origin": 400,
@@ -135,16 +148,26 @@ class Store:
         data_dir: str,
         max_db_bytes: int = DEFAULT_MAX_DB_BYTES,
         max_users: int = DEFAULT_MAX_USERS,
+        history_max_per_bucket: int = DEFAULT_HISTORY_MAX_PER_BUCKET,
+        preshrink_max_per_bucket: int = DEFAULT_PRESHRINK_MAX_PER_BUCKET,
+        canonical_mirror_hosts: tuple[str, ...] = (),
     ) -> None:
         if int(max_db_bytes) < 0:
             raise ValueError("bad_max_db_bytes")
         if int(max_users) < 0:
             raise ValueError("bad_max_users")
+        if int(history_max_per_bucket) < 0:
+            raise ValueError("bad_history_max_per_bucket")
+        if int(preshrink_max_per_bucket) < 0:
+            raise ValueError("bad_preshrink_max_per_bucket")
         ensure_private_dir(data_dir)
         self.data_dir = data_dir
         self.path = os.path.join(data_dir, "sync.db")
         self.max_db_bytes = int(max_db_bytes)
         self.max_users = int(max_users)
+        self.history_max_per_bucket = int(history_max_per_bucket)
+        self.preshrink_max_per_bucket = int(preshrink_max_per_bucket)
+        self.canonical_mirror_hosts = tuple(canonical_mirror_hosts)
         self._lock = threading.Lock()
         self._reader_local = threading.local()
         self._reader_lock = threading.Lock()
@@ -254,6 +277,70 @@ class Store:
         with self._lock:
             self._conn.execute("PRAGMA wal_checkpoint(FULL)")
 
+    def hot_backup(
+        self,
+        backup_dir: str,
+        day: date,
+        retention_days: int = DEFAULT_BACKUP_RETENTION_DAYS,
+    ) -> str:
+        ensure_private_dir(backup_dir)
+        stamp = day.strftime("%Y%m%d")
+        final_path = os.path.join(backup_dir, f"sync-{stamp}.db")
+        tmp_path = os.path.join(backup_dir, f".sync-{stamp}.db.tmp")
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        src: sqlite3.Connection | None = None
+        dst: sqlite3.Connection | None = None
+        try:
+            src_uri = f"{Path(self.path).resolve().as_uri()}?mode=ro"
+            src = sqlite3.connect(src_uri, uri=True, check_same_thread=False)
+            src.execute("PRAGMA busy_timeout=3000")
+            src.execute("PRAGMA cache_size=-256")
+            src.execute("PRAGMA mmap_size=0")
+            dst = sqlite3.connect(tmp_path, check_same_thread=False)
+            dst.execute("PRAGMA cache_size=-256")
+            dst.execute("PRAGMA mmap_size=0")
+            src.backup(dst, pages=64, sleep=0.05)
+        except Exception:
+            if dst is not None:
+                try:
+                    dst.close()
+                except sqlite3.Error:
+                    pass
+                dst = None
+            if src is not None:
+                try:
+                    src.close()
+                except sqlite3.Error:
+                    pass
+                src = None
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        finally:
+            if dst is not None:
+                try:
+                    dst.close()
+                except sqlite3.Error:
+                    pass
+            if src is not None:
+                try:
+                    src.close()
+                except sqlite3.Error:
+                    pass
+        if os.name != "nt":
+            os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, final_path)
+        if retention_days > 0:
+            prune_old_backups(backup_dir, day, retention_days)
+        return final_path
+
     def _migrate(self) -> None:
         self._conn.executescript(
             """
@@ -288,8 +375,87 @@ class Store:
                 created_at INTEGER NOT NULL,
                 FOREIGN KEY (sync_user_id) REFERENCES users(sync_user_id)
             );
+            CREATE TABLE IF NOT EXISTS blob_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sync_user_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                rev INTEGER NOT NULL,
+                ciphertext BLOB NOT NULL,
+                sha256 TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                archived_at INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                FOREIGN KEY (sync_user_id) REFERENCES users(sync_user_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_blob_history_lookup
+                ON blob_history (sync_user_id, name, reason, id);
             """
         )
+
+    def _is_official_mirror(self, origin: str) -> bool:
+        return site_verify.is_official_wnacg_mirror_origin(
+            origin,
+            self.canonical_mirror_hosts,
+        )
+
+    def _find_official_mirror_user_locked(self, nicename_key: str) -> str | None:
+        rows = self._conn.execute(
+            "SELECT sync_user_id, origin, nicename, created_at FROM users"
+        ).fetchall()
+        matches = [
+            row
+            for row in rows
+            if str(row["nicename"]).strip().lower() == nicename_key
+            and self._is_official_mirror(str(row["origin"]))
+        ]
+        if not matches:
+            return None
+        if len(matches) == 1:
+            return str(matches[0]["sync_user_id"])
+        best_rank: tuple[int, int, int, int, int, str] | None = None
+        best_uid: str | None = None
+        for row in matches:
+            uid = str(row["sync_user_id"])
+            created_at = int(row["created_at"])
+            blob_stats = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), -1) AS max_updated
+                FROM blobs
+                WHERE sync_user_id = ?
+                """,
+                (uid,),
+            ).fetchone()
+            blob_count = int(blob_stats["cnt"])
+            max_blob_updated = int(blob_stats["max_updated"])
+            if blob_count > 0:
+                rank = (0, -blob_count, -max_blob_updated, 0, created_at, uid)
+            else:
+                hist_stats = self._conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt,
+                           COALESCE(MAX(archived_at), -1) AS max_archived,
+                           COALESCE(MAX(id), -1) AS max_id
+                    FROM blob_history
+                    WHERE sync_user_id = ?
+                    """,
+                    (uid,),
+                ).fetchone()
+                hist_count = int(hist_stats["cnt"])
+                if hist_count > 0:
+                    rank = (
+                        1,
+                        0,
+                        -int(hist_stats["max_archived"]),
+                        -int(hist_stats["max_id"]),
+                        created_at,
+                        uid,
+                    )
+                else:
+                    rank = (2, 0, 0, 0, created_at, uid)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best_uid = uid
+        return best_uid
 
     def ensure_user(self, origin: str, nicename: str, moment_ms: int) -> str:
         if not isinstance(nicename, str):
@@ -297,10 +463,29 @@ class Store:
         cleaned = nicename.strip()
         if not cleaned or cleaned == _RETIRED_FALLBACK_NICENAME:
             raise ValueError("invalid nicename")
-        user_id = hashlib.sha256(f"{origin}\n{nicename}".encode()).hexdigest()
+        is_official = self._is_official_mirror(origin)
+        nicename_key = cleaned.lower()
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                if is_official:
+                    existing_id = self._find_official_mirror_user_locked(nicename_key)
+                    if existing_id is not None:
+                        self._conn.execute(
+                            """
+                            UPDATE users
+                            SET origin = ?, nicename = ?
+                            WHERE sync_user_id = ?
+                            """,
+                            (origin, nicename, existing_id),
+                        )
+                        self._conn.execute("COMMIT")
+                        return existing_id
+                    user_id = hashlib.sha256(
+                        f"{_OFFICIAL_MIRROR_CANONICAL_SCOPE}\n{nicename_key}".encode()
+                    ).hexdigest()
+                else:
+                    user_id = hashlib.sha256(f"{origin}\n{nicename}".encode()).hexdigest()
                 if self.max_users > 0:
                     exists = self._conn.execute(
                         "SELECT 1 FROM users WHERE sync_user_id = ?",
@@ -430,6 +615,45 @@ class Store:
             "updated_at": int(row["updated_at"]),
         }
 
+    def _history_limit_for_reason(self, reason: str) -> int:
+        if reason == "pre_shrink":
+            return self.preshrink_max_per_bucket
+        return self.history_max_per_bucket
+
+    def _archive_current_blob_locked(
+        self,
+        user_id: str,
+        name: str,
+        archived_at: int,
+        reason: str,
+    ) -> None:
+        limit = self._history_limit_for_reason(reason)
+        if limit <= 0:
+            return
+        self._conn.execute(
+            """
+            INSERT INTO blob_history
+                (sync_user_id, name, rev, ciphertext, sha256, updated_at, archived_at, reason)
+            SELECT sync_user_id, name, rev, ciphertext, sha256, updated_at, ?, ?
+            FROM blobs
+            WHERE sync_user_id = ? AND name = ?
+            """,
+            (archived_at, reason, user_id, name),
+        )
+        self._conn.execute(
+            """
+            DELETE FROM blob_history
+            WHERE sync_user_id = ? AND name = ? AND reason = ?
+              AND id NOT IN (
+                  SELECT id FROM blob_history
+                  WHERE sync_user_id = ? AND name = ? AND reason = ?
+                  ORDER BY id DESC
+                  LIMIT ?
+              )
+            """,
+            (user_id, name, reason, user_id, name, reason, limit),
+        )
+
     def put_blob(self, user_id: str, name: str, if_match: int, ciphertext: bytes, digest: str, moment_ms: int):
         new_size = len(ciphertext)
         with self._lock:
@@ -487,6 +711,12 @@ class Store:
                     if self.max_db_bytes > 0 and new_size > old_size and projected > self.max_db_bytes:
                         self._conn.execute("ROLLBACK")
                         return "quota_exceeded", None
+                    reason = (
+                        "pre_shrink"
+                        if old_size >= PRESHRINK_MIN_OLD_BYTES and new_size * 5 < old_size
+                        else "overwrite"
+                    )
+                    self._archive_current_blob_locked(user_id, name, moment_ms, reason)
                     rev = current_rev + 1
                     self._conn.execute(
                         """
@@ -513,6 +743,120 @@ class Store:
                 self._conn.execute("ROLLBACK")
                 raise
         return "ok", saved
+
+    def delete_blob(self, user_id: str, name: str, moment_ms: int) -> bool:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT 1 FROM blobs WHERE sync_user_id = ? AND name = ?",
+                    (user_id, name),
+                ).fetchone()
+                if row is None:
+                    self._conn.execute("ROLLBACK")
+                    return False
+                self._archive_current_blob_locked(user_id, name, moment_ms, "delete")
+                self._conn.execute(
+                    "DELETE FROM blobs WHERE sync_user_id = ? AND name = ?",
+                    (user_id, name),
+                )
+                self._conn.execute("COMMIT")
+                removed = self._blob_sizes.pop((user_id, name), 0)
+                self._total_blob_bytes = max(0, self._total_blob_bytes - removed)
+                return True
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def delete_user(self, user_id: str) -> bool:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute("DELETE FROM pair_codes WHERE sync_user_id = ?", (user_id,))
+                self._conn.execute("DELETE FROM tokens WHERE sync_user_id = ?", (user_id,))
+                self._conn.execute("DELETE FROM blob_history WHERE sync_user_id = ?", (user_id,))
+                self._conn.execute("DELETE FROM blobs WHERE sync_user_id = ?", (user_id,))
+                cur = self._conn.execute("DELETE FROM users WHERE sync_user_id = ?", (user_id,))
+                self._conn.execute("COMMIT")
+                removed_keys = [key for key in self._blob_sizes if key[0] == user_id]
+                for key in removed_keys:
+                    self._total_blob_bytes = max(
+                        0, self._total_blob_bytes - self._blob_sizes.pop(key)
+                    )
+                return cur.rowcount > 0
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def restore_blob_from_history(self, history_id: int, moment_ms: int) -> dict[str, Any]:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                hist = self._conn.execute(
+                    """
+                    SELECT sync_user_id, name, rev, ciphertext, sha256,
+                           LENGTH(ciphertext) AS size
+                    FROM blob_history
+                    WHERE id = ?
+                    """,
+                    (int(history_id),),
+                ).fetchone()
+                if hist is None:
+                    self._conn.execute("ROLLBACK")
+                    raise LookupError("history_not_found")
+                user_id = str(hist["sync_user_id"])
+                name = str(hist["name"])
+                hist_rev = int(hist["rev"])
+                ciphertext = bytes(hist["ciphertext"])
+                digest = str(hist["sha256"])
+                new_size = int(hist["size"])
+                current = self._conn.execute(
+                    """
+                    SELECT rev, LENGTH(ciphertext) AS size
+                    FROM blobs
+                    WHERE sync_user_id = ? AND name = ?
+                    """,
+                    (user_id, name),
+                ).fetchone()
+                if current is not None:
+                    current_rev = int(current["rev"])
+                    old_size = self._blob_sizes.get((user_id, name), int(current["size"]))
+                    self._archive_current_blob_locked(user_id, name, moment_ms, "pre_restore")
+                    new_rev = max(current_rev, hist_rev) + 1
+                    self._conn.execute(
+                        """
+                        UPDATE blobs
+                        SET rev = ?, ciphertext = ?, sha256 = ?, updated_at = ?
+                        WHERE sync_user_id = ? AND name = ?
+                        """,
+                        (new_rev, ciphertext, digest, moment_ms, user_id, name),
+                    )
+                else:
+                    old_size = 0
+                    new_rev = hist_rev + 1
+                    self._conn.execute(
+                        """
+                        INSERT INTO blobs
+                            (sync_user_id, name, rev, ciphertext, sha256, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (user_id, name, new_rev, ciphertext, digest, moment_ms),
+                    )
+                self._conn.execute("COMMIT")
+                self._blob_sizes[(user_id, name)] = new_size
+                self._total_blob_bytes = max(0, self._total_blob_bytes - old_size + new_size)
+                return {
+                    "restored_from_id": int(history_id),
+                    "bucket": name,
+                    "rev": new_rev,
+                    "bytes": new_size,
+                    "updated_at": int(moment_ms),
+                }
+            except LookupError:
+                raise
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def create_pair(self, user_id: str, moment_ms: int):
         expires = moment_ms + PAIR_TTL_SECONDS * 1000
@@ -662,6 +1006,106 @@ class AuditLog:
             return "\n".join(self.lines)
 
 
+def prune_old_backups(backup_dir: str, today: date, retention_days: int) -> list[str]:
+    if retention_days <= 0 or not os.path.isdir(backup_dir):
+        return []
+    removed: list[str] = []
+    for entry in os.listdir(backup_dir):
+        match = _BACKUP_NAME_RE.match(entry)
+        if match is None:
+            continue
+        try:
+            file_day = datetime.strptime(match.group(1), "%Y%m%d").replace(
+                tzinfo=timezone.utc
+            ).date()
+        except ValueError:
+            continue
+        if (today - file_day).days >= retention_days:
+            target = os.path.join(backup_dir, entry)
+            try:
+                os.unlink(target)
+                removed.append(entry)
+            except OSError:
+                pass
+    return removed
+
+
+class BackupScheduler:
+    def __init__(
+        self,
+        store: Store,
+        now,
+        retention_days: int = DEFAULT_BACKUP_RETENTION_DAYS,
+        interval_sec: float = DEFAULT_BACKUP_INTERVAL_SEC,
+        backup_dir: str | None = None,
+        on_error=None,
+    ) -> None:
+        if int(retention_days) < 0:
+            raise ValueError("bad_backup_retention_days")
+        if float(interval_sec) <= 0:
+            raise ValueError("bad_backup_interval_sec")
+        self.store = store
+        self.now = now
+        self.retention_days = int(retention_days)
+        self.interval_sec = float(interval_sec)
+        self.backup_dir = backup_dir or os.path.join(store.data_dir, "backups")
+        self._on_error = on_error
+        self._stop_event = threading.Event()
+        self._run_lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self.last_error: str | None = None
+
+    def start(self) -> None:
+        if self.retention_days <= 0:
+            return
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._loop,
+            name="wnacg-sync-backup",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=timeout)
+            self._thread = None
+
+    def backup_if_needed(self) -> str | None:
+        with self._run_lock:
+            if self.retention_days <= 0 or self.store._closed:
+                return None
+            today = datetime.fromtimestamp(float(self.now()), tz=timezone.utc).date()
+            target = os.path.join(self.backup_dir, f"sync-{today.strftime('%Y%m%d')}.db")
+            if os.path.exists(target):
+                prune_old_backups(self.backup_dir, today, self.retention_days)
+                return None
+            return self.store.hot_backup(
+                self.backup_dir,
+                today,
+                retention_days=self.retention_days,
+            )
+
+    def _loop(self) -> None:
+        wait_sec = min(self.interval_sec, float(BACKUP_POLL_MAX_SECONDS))
+        while not self._stop_event.is_set():
+            try:
+                self.backup_if_needed()
+            except Exception as exc:  # noqa: BLE001
+                err_name = type(exc).__name__
+                self.last_error = err_name
+                if self._on_error is not None:
+                    try:
+                        self._on_error(err_name)
+                    except Exception:  # noqa: BLE001
+                        pass
+            self._stop_event.wait(wait_sec)
+
+
 class App:
     def __init__(
         self,
@@ -672,8 +1116,14 @@ class App:
         verify_proxy: str | None = None,
         trusted_proxies=None,
         allowed_origins=None,
+        canonical_mirror_hosts=None,
         max_db_bytes: int = DEFAULT_MAX_DB_BYTES,
         max_users: int = DEFAULT_MAX_USERS,
+        history_max_per_bucket: int = DEFAULT_HISTORY_MAX_PER_BUCKET,
+        preshrink_max_per_bucket: int = DEFAULT_PRESHRINK_MAX_PER_BUCKET,
+        backup_retention_days: int = DEFAULT_BACKUP_RETENTION_DAYS,
+        backup_interval_sec: float = DEFAULT_BACKUP_INTERVAL_SEC,
+        auto_start_backup: bool = True,
     ) -> None:
         chosen = transport or site_verify.HttpsTransport(verify_proxy)
         if trusted_proxies is None:
@@ -697,16 +1147,48 @@ class App:
             parsed_allowed_origins = (
                 site_verify.parse_allowed_origins(",".join(items)) if items else ()
             )
-        self.store = Store(data_dir, max_db_bytes=max_db_bytes, max_users=max_users)
+        parsed_canonical_mirror_hosts: tuple[str, ...]
+        if canonical_mirror_hosts is None:
+            parsed_canonical_mirror_hosts = ()
+        elif isinstance(canonical_mirror_hosts, str):
+            parsed_canonical_mirror_hosts = site_verify.parse_canonical_mirror_hosts(
+                canonical_mirror_hosts
+            )
+        else:
+            mirror_items = list(canonical_mirror_hosts)
+            parsed_canonical_mirror_hosts = (
+                site_verify.parse_canonical_mirror_hosts(",".join(mirror_items))
+                if mirror_items
+                else ()
+            )
+        self.store = Store(
+            data_dir,
+            max_db_bytes=max_db_bytes,
+            max_users=max_users,
+            history_max_per_bucket=history_max_per_bucket,
+            preshrink_max_per_bucket=preshrink_max_per_bucket,
+            canonical_mirror_hosts=parsed_canonical_mirror_hosts,
+        )
         self.transport = chosen
         self.now = now or time.time
         self.timeout = timeout
         self.trusted_proxies = parsed_proxies
         self.allowed_origins = parsed_allowed_origins
+        self.canonical_mirror_hosts = parsed_canonical_mirror_hosts
         self.limiter = RateLimiter()
         self.log = AuditLog()
+        self.backup_scheduler = BackupScheduler(
+            self.store,
+            self.now,
+            retention_days=backup_retention_days,
+            interval_sec=backup_interval_sec,
+            on_error=lambda _err: self.log.event("BACKUP", "/internal/backup", 500),
+        )
+        if auto_start_backup and backup_retention_days > 0:
+            self.backup_scheduler.start()
 
     def close(self) -> None:
+        self.backup_scheduler.stop()
         self.store.close()
 
     def moment_ms(self) -> int:
@@ -1569,7 +2051,119 @@ def _bucket_meta_json(row: dict) -> dict:
     }
 
 
+def inspect_db_history(db_path: str) -> dict[str, Any]:
+    if not os.path.isfile(db_path):
+        raise FileNotFoundError("db_not_found")
+    uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA busy_timeout=3000")
+        tables = {
+            str(row["name"])
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        blobs: list[dict[str, Any]] = []
+        if "blobs" in tables:
+            for row in conn.execute(
+                """
+                SELECT name, rev, LENGTH(ciphertext) AS size, updated_at
+                FROM blobs
+                ORDER BY name ASC, rev DESC, updated_at DESC
+                """
+            ):
+                blobs.append(
+                    {
+                        "bucket": str(row["name"]),
+                        "rev": int(row["rev"]),
+                        "bytes": int(row["size"]),
+                        "updated_at": int(row["updated_at"]),
+                    }
+                )
+        history: list[dict[str, Any]] = []
+        if "blob_history" in tables:
+            for row in conn.execute(
+                """
+                SELECT id, name, rev, LENGTH(ciphertext) AS size, reason, updated_at, archived_at
+                FROM blob_history
+                ORDER BY id DESC
+                """
+            ):
+                history.append(
+                    {
+                        "id": int(row["id"]),
+                        "bucket": str(row["name"]),
+                        "rev": int(row["rev"]),
+                        "bytes": int(row["size"]),
+                        "reason": str(row["reason"]),
+                        "updated_at": int(row["updated_at"]),
+                        "archived_at": int(row["archived_at"]),
+                    }
+                )
+        return {"blobs": blobs, "history": history}
+    finally:
+        conn.close()
+
+
+def restore_db_history(
+    data_dir: str,
+    history_id: int,
+    moment_ms: int | None = None,
+) -> dict[str, Any]:
+    db_path = os.path.join(data_dir, "sync.db")
+    if not os.path.isfile(db_path):
+        raise FileNotFoundError("db_not_found")
+    store = Store(data_dir)
+    try:
+        ts = int(time.time() * 1000) if moment_ms is None else int(moment_ms)
+        return store.restore_blob_from_history(history_id, ts)
+    finally:
+        store.close()
+
+
+def _main_inspect_history(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="wnacg-sync inspect-history")
+    parser.add_argument(
+        "--data-dir",
+        default=os.environ.get("WNACG_SYNC_DATA_DIR", "wnacg-sync-data"),
+    )
+    parser.add_argument("--db", default=None)
+    args = parser.parse_args(argv)
+    db_path = args.db or os.path.join(args.data_dir, "sync.db")
+    try:
+        summary = inspect_db_history(db_path)
+    except (FileNotFoundError, sqlite3.Error):
+        return 2
+    sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+    return 0
+
+
+def _main_restore_history(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="wnacg-sync restore-history")
+    parser.add_argument(
+        "--data-dir",
+        default=os.environ.get("WNACG_SYNC_DATA_DIR", "wnacg-sync-data"),
+    )
+    parser.add_argument("--history-id", type=int, required=True)
+    args = parser.parse_args(argv)
+    if args.history_id <= 0:
+        return 2
+    try:
+        result = restore_db_history(args.data_dir, args.history_id)
+    except (FileNotFoundError, LookupError, sqlite3.Error):
+        return 2
+    sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if raw_argv and raw_argv[0] == "inspect-history":
+        return _main_inspect_history(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "restore-history":
+        return _main_restore_history(raw_argv[1:])
+
     parser = argparse.ArgumentParser(prog="wnacg-sync")
     parser.add_argument("--host", default=os.environ.get("WNACG_SYNC_HOST", DEFAULT_HOST))
     parser.add_argument(
@@ -1590,6 +2184,12 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("WNACG_SYNC_ALLOWED_ORIGINS", DEFAULT_ALLOWED_ORIGINS),
     )
     parser.add_argument(
+        "--canonical-mirror-hosts",
+        default=os.environ.get(
+            "WNACG_SYNC_CANONICAL_MIRROR_HOSTS", DEFAULT_CANONICAL_MIRROR_HOSTS
+        ),
+    )
+    parser.add_argument(
         "--max-db-bytes",
         default=os.environ.get("WNACG_SYNC_MAX_DB_BYTES", str(DEFAULT_MAX_DB_BYTES)),
     )
@@ -1597,17 +2197,55 @@ def main(argv: list[str] | None = None) -> int:
         "--max-users",
         default=os.environ.get("WNACG_SYNC_MAX_USERS", str(DEFAULT_MAX_USERS)),
     )
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "--history-max-per-bucket",
+        default=os.environ.get(
+            "WNACG_SYNC_HISTORY_MAX_PER_BUCKET", str(DEFAULT_HISTORY_MAX_PER_BUCKET)
+        ),
+    )
+    parser.add_argument(
+        "--preshrink-max-per-bucket",
+        default=os.environ.get(
+            "WNACG_SYNC_PRESHRINK_MAX_PER_BUCKET", str(DEFAULT_PRESHRINK_MAX_PER_BUCKET)
+        ),
+    )
+    parser.add_argument(
+        "--backup-retention-days",
+        default=os.environ.get(
+            "WNACG_SYNC_BACKUP_RETENTION_DAYS", str(DEFAULT_BACKUP_RETENTION_DAYS)
+        ),
+    )
+    parser.add_argument(
+        "--backup-interval-sec",
+        default=os.environ.get(
+            "WNACG_SYNC_BACKUP_INTERVAL_SEC", str(DEFAULT_BACKUP_INTERVAL_SEC)
+        ),
+    )
+    args = parser.parse_args(raw_argv)
     if args.port < 1 or args.port > 65535:
         return 2
     try:
         verify_proxy = site_verify.parse_verify_proxy(os.environ.get("WNACG_SYNC_VERIFY_PROXY"))
         trusted_proxies = parse_trusted_proxies(args.trusted_proxies)
         allowed_origins = site_verify.parse_allowed_origins(args.allowed_origins)
+        canonical_mirror_hosts = site_verify.parse_canonical_mirror_hosts(
+            args.canonical_mirror_hosts
+        )
         max_db_bytes = int(args.max_db_bytes)
         max_users = int(args.max_users)
-        if max_db_bytes < 0 or max_users < 0:
-            raise ValueError("negative_limit")
+        history_max_per_bucket = int(args.history_max_per_bucket)
+        preshrink_max_per_bucket = int(args.preshrink_max_per_bucket)
+        backup_retention_days = int(args.backup_retention_days)
+        backup_interval_sec = float(args.backup_interval_sec)
+        if (
+            max_db_bytes < 0
+            or max_users < 0
+            or history_max_per_bucket < 0
+            or preshrink_max_per_bucket < 0
+            or backup_retention_days < 0
+            or backup_interval_sec <= 0
+        ):
+            raise ValueError("invalid_limit")
     except ValueError:
         return 2
     app = App(
@@ -1615,8 +2253,13 @@ def main(argv: list[str] | None = None) -> int:
         verify_proxy=verify_proxy,
         trusted_proxies=trusted_proxies,
         allowed_origins=allowed_origins,
+        canonical_mirror_hosts=canonical_mirror_hosts,
         max_db_bytes=max_db_bytes,
         max_users=max_users,
+        history_max_per_bucket=history_max_per_bucket,
+        preshrink_max_per_bucket=preshrink_max_per_bucket,
+        backup_retention_days=backup_retention_days,
+        backup_interval_sec=backup_interval_sec,
     )
     httpd = SyncHTTPServer((args.host, args.port), app)
     try:

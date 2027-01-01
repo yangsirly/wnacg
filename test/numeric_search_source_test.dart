@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/backend/storage.dart';
+import 'package:wnacg/configs/config_reload.dart';
 import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/configs/numeric_search_source.dart';
 import 'package:wnacg/configs/themes.dart';
@@ -76,6 +77,54 @@ void main() {
       await writeProperty(numericSearchSourcePropertyKey, 'invalid_mode');
       await initNumericSearchSource();
       expect(numericSearchSource, NumericSearchSource.both);
+    },
+  );
+
+  test(
+    'reloadRestoredConfigs reloads numeric_search_source and notifies listeners',
+    () async {
+      await setNumericSearchSource(NumericSearchSource.both);
+      final beforeEvent = numericSearchSourceEvent.value;
+      var notifications = 0;
+      void listener() => notifications++;
+      numericSearchSourceEvent.addListener(listener);
+      addTearDown(() => numericSearchSourceEvent.removeListener(listener));
+
+      // Simulate backup restore / cloud sync writing storage directly.
+      await writeProperty(
+        numericSearchSourcePropertyKey,
+        NumericSearchSource.jmOnly.toString(),
+      );
+      expect(numericSearchSource, NumericSearchSource.both);
+
+      await reloadRestoredConfigs(
+        reloadPreferences: true,
+        reloadDiscover: false,
+        reloadRecommend: false,
+      );
+      expect(numericSearchSource, NumericSearchSource.jmOnly);
+      expect(numericSearchSourceEvent.value, beforeEvent + 1);
+      expect(notifications, 1);
+
+      // Reloading again without a stored change does not spuriously notify.
+      await reloadRestoredConfigs(
+        reloadPreferences: true,
+        reloadDiscover: false,
+        reloadRecommend: false,
+      );
+      expect(numericSearchSource, NumericSearchSource.jmOnly);
+      expect(numericSearchSourceEvent.value, beforeEvent + 1);
+      expect(notifications, 1);
+
+      // initRestorablePreferenceConfigs also keeps numericSearchSource in sync.
+      await writeProperty(
+        numericSearchSourcePropertyKey,
+        NumericSearchSource.wnacgOnly.toString(),
+      );
+      await initRestorablePreferenceConfigs();
+      expect(numericSearchSource, NumericSearchSource.wnacgOnly);
+      expect(numericSearchSourceEvent.value, beforeEvent + 2);
+      expect(notifications, 2);
     },
   );
 

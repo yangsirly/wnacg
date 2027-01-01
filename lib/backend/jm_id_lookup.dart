@@ -436,6 +436,7 @@ Future<({String? jmId, bool cacheable})> _searchJmIdByTitle({
   final candidates = ordered.take(_maxSearchHosts).toList();
   final allowed = candidates.toSet();
   final triedHosts = <String>{};
+  final visitedUrls = <String>{};
 
   for (final host in candidates) {
     if (triedHosts.contains(host)) continue;
@@ -455,6 +456,7 @@ Future<({String? jmId, bool cacheable})> _searchJmIdByTitle({
       }),
       allowedHosts: allowed,
       triedHosts: triedHosts,
+      visitedUrls: visitedUrls,
       client: client,
       timeout: routeBudget,
     );
@@ -478,6 +480,7 @@ Future<String?> _cookieLessSearchGet({
   required Uri initialUri,
   required Set<String> allowedHosts,
   required Set<String> triedHosts,
+  required Set<String> visitedUrls,
   required http.Client client,
   required Duration timeout,
 }) async {
@@ -486,12 +489,19 @@ Future<String?> _cookieLessSearchGet({
   for (var redirects = 0; redirects <= defaultJmMaxRedirects; redirects++) {
     final remaining = timeout - clock.elapsed;
     if (remaining <= Duration.zero) return null;
-    if (!allowedHosts.contains(uri.host) || !triedHosts.add(uri.host)) {
+    final host = uri.host.toLowerCase();
+    if (!allowedHosts.contains(host)) {
       return null;
     }
     if (uri.scheme != 'https' || uri.userInfo.isNotEmpty || uri.hasPort) {
       return null;
     }
+    final canonicalUrl = uri.replace(host: host).toString();
+    if ((!triedHosts.contains(host) && triedHosts.length >= _maxSearchHosts) ||
+        !visitedUrls.add(canonicalUrl)) {
+      return null;
+    }
+    triedHosts.add(host);
     final request = http.Request('GET', uri)
       ..followRedirects = false
       ..headers['User-Agent'] = defaultSiteUserAgent

@@ -2,11 +2,13 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/backend/downloads.dart' as downloads;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/configs/themes.dart';
+import 'package:wnacg/lab/recommend/discovery_state_store.dart';
 import 'package:wnacg/lab/recommend/preference_insights.dart';
 import 'package:wnacg/lab/recommend/recommend_controller.dart';
 import 'package:wnacg/lab/recommend/recommend_models.dart';
@@ -1356,4 +1358,126 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets(
+    'tab bar keeps count labels single-line and horizontally aligned across phone widths and text scales',
+    (tester) async {
+      final kv = _MemoryRecommendKv();
+      final stateStore = DiscoveryStateStore(kv: kv, scopeProvider: () => '');
+      await stateStore.dismiss(<int>[for (var i = 1; i <= 24; i++) 2000 + i]);
+
+      final controller = TagRecommendController(
+        store: RecommendStore(
+          kv: kv,
+          nowMs: () => fixedNow.millisecondsSinceEpoch,
+        ),
+        localDataSource: _SpyLocalDataSource(RecommendLocalDataset.empty),
+        folderSource: _FakeOfficialFolderSource(),
+        discoveryStateStore: stateStore,
+        now: () => fixedNow,
+      );
+      addTearDown(controller.dispose);
+      await controller.setEnabled(true);
+      for (var i = 1; i <= 128; i++) {
+        await controller.setFeedback(
+          workId: 3000 + i,
+          vote: i.isEven ? TagFeedbackVote.like : TagFeedbackVote.dislike,
+          tags: const <String>['纯爱'],
+        );
+      }
+
+      addTearDown(tester.view.reset);
+
+      for (final size in const <Size>[Size(360, 800), Size(412, 915)]) {
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1.0;
+
+        for (final scale in const <double>[1.0, 1.15, 1.3]) {
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: lightTheme,
+              builder: (context, child) => MediaQuery(
+                data: MediaQuery.of(
+                  context,
+                ).copyWith(textScaler: TextScaler.linear(scale)),
+                child: child!,
+              ),
+              home: PreferenceInsightsScreen(
+                controller: controller,
+                discoveryStateStore: stateStore,
+                originProviderForTest: () => 'https://offline.invalid',
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          expect(tester.takeException(), isNull);
+          expect(find.text('标签偏好'), findsOneWidget);
+          expect(find.text('反馈记录 (128)'), findsOneWidget);
+          expect(find.text('已隐藏 (24)'), findsOneWidget);
+
+          final tabKeys = const <Key>[
+            preferenceInsightsTagsTabKey,
+            preferenceInsightsFeedbackTabKey,
+            preferenceInsightsHiddenTabKey,
+          ];
+          final textCenterYs = <double>[];
+          final tabCenterYs = <double>[];
+          for (final key in tabKeys) {
+            final richTextFinder = find.descendant(
+              of: find.byKey(key),
+              matching: find.byType(RichText),
+            );
+            expect(richTextFinder, findsOneWidget);
+            final paragraph = tester.renderObject<RenderParagraph>(
+              richTextFinder,
+            );
+            final painter = TextPainter(
+              text: paragraph.text,
+              textDirection: paragraph.textDirection,
+              textScaler: paragraph.textScaler,
+              maxLines: paragraph.maxLines,
+            )..layout(maxWidth: paragraph.constraints.maxWidth);
+            addTearDown(painter.dispose);
+            expect(
+              painter.computeLineMetrics().length,
+              1,
+              reason:
+                  'Tab $key must render single-line at ${size.width}x${size.height} scale=$scale',
+            );
+            final plainText = paragraph.text.toPlainText();
+            final boxes = paragraph.getBoxesForSelection(
+              TextSelection(baseOffset: 0, extentOffset: plainText.length),
+            );
+            expect(boxes, isNotEmpty);
+            expect(
+              boxes.map((b) => b.top.round()).toSet().length,
+              1,
+              reason:
+                  'Tab $key boxes must sit on one horizontal line at ${size.width}x${size.height} scale=$scale',
+            );
+            textCenterYs.add(tester.getCenter(richTextFinder).dy);
+            tabCenterYs.add(tester.getCenter(find.byKey(key)).dy);
+          }
+
+          for (var i = 1; i < tabKeys.length; i++) {
+            expect(
+              (textCenterYs[i] - textCenterYs[0]).abs(),
+              lessThanOrEqualTo(1.5),
+              reason:
+                  'Tab text center.dy mismatch at ${size.width}x${size.height} scale=$scale',
+            );
+            expect(
+              (tabCenterYs[i] - tabCenterYs[0]).abs(),
+              lessThanOrEqualTo(1.5),
+              reason:
+                  'Tab box center.dy mismatch at ${size.width}x${size.height} scale=$scale',
+            );
+          }
+        }
+      }
+
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 }

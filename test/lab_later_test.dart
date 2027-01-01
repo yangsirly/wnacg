@@ -147,8 +147,7 @@ void main() {
 
         final rawKv = await storage.readProperty(labShelfMarkersPropertyKey);
         expect(rawKv, contains('保留标题的作品'));
-        expect(rawKv, isNot(contains('https://')));
-        expect(rawKv, isNot(contains('secret.example.invalid')));
+        expect(rawKv, contains('https://secret.example.invalid/private/cover.jpg'));
         expect(rawKv, isNot(contains('cookie')));
 
         // Clear all local history; saved 稍后再看 entry must survive and stay recognizable.
@@ -160,6 +159,10 @@ void main() {
         );
         expect(reloaded[707]?.readLater, isTrue);
         expect(reloaded[707]?.titleSnapshot, '保留标题的作品');
+        expect(
+          reloaded[707]?.coverSnapshot,
+          'https://secret.example.invalid/private/cover.jpg',
+        );
       } finally {
         labShelfLaterController.resetForTest();
         await storage.closeStorage();

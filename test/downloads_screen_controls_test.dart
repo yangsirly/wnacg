@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_styled_toast/flutter_styled_toast.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/backend/downloads.dart' as downloads_backend;
@@ -1624,6 +1625,119 @@ void main() {
             'Pure pageDown ticks and selection rebuilds on 500 items must not recompute visible IDs',
       );
       expect(stopwatch.elapsedMilliseconds, lessThan(10000));
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 12));
+    },
+  );
+
+  testWidgets(
+    'view-mode chips keep count labels single-line and vertically aligned across phone widths and text scales',
+    (tester) async {
+      final items = <ComicDownloadDto>[
+        for (var i = 1; i <= 128; i++)
+          _dto(
+            id: i,
+            title: 'Comic $i',
+            status: i <= 24
+                ? downloads_backend.downloadStatusPending
+                : downloads_backend.downloadStatusSuccess,
+            pageDown: i <= 24 ? 3 : 10,
+            queueOrder: i,
+            createdAt: i,
+          ),
+      ];
+      addTearDown(tester.view.reset);
+
+      for (final size in const <Size>[Size(360, 800), Size(412, 915)]) {
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1.0;
+
+        for (final scale in const <double>[1.0, 1.3]) {
+          await tester.pumpWidget(
+            StyledToast(
+              child: MaterialApp(
+                builder: (context, child) => MediaQuery(
+                  data: MediaQuery.of(
+                    context,
+                  ).copyWith(textScaler: TextScaler.linear(scale)),
+                  child: child!,
+                ),
+                home: DownloadsScreen(
+                  key: ValueKey<String>('${size.width}_$scale'),
+                  loadDownloadsForTest: () async =>
+                      ComicDownloadsRes(downloads: List.of(items)),
+                  loadDownloadSizesForTest: (_) async => const <int, int>{},
+                  loadReadDownloadIdsForTest: (_) async => const <int>{},
+                  downloadBusyForTest: ValueNotifier<bool>(false),
+                  downloadWaitingForWifiForTest: ValueNotifier<bool>(false),
+                ),
+              ),
+            ),
+          );
+          await _settle(tester);
+
+          expect(tester.takeException(), isNull);
+          expect(find.text('全部下载 (128)'), findsOneWidget);
+          expect(find.text('下载队列 (24)'), findsOneWidget);
+
+          final allTextFinder = find.descendant(
+            of: find.byKey(downloadsViewModeAllKey),
+            matching: find.byType(RichText),
+          );
+          final queueTextFinder = find.descendant(
+            of: find.byKey(downloadsViewModeQueueKey),
+            matching: find.byType(RichText),
+          );
+          expect(allTextFinder, findsOneWidget);
+          expect(queueTextFinder, findsOneWidget);
+
+          final allParagraph = tester.renderObject<RenderParagraph>(
+            allTextFinder,
+          );
+          final queueParagraph = tester.renderObject<RenderParagraph>(
+            queueTextFinder,
+          );
+          for (final entry in <({String label, RenderParagraph paragraph})>[
+            (label: 'all', paragraph: allParagraph),
+            (label: 'queue', paragraph: queueParagraph),
+          ]) {
+            final painter = TextPainter(
+              text: entry.paragraph.text,
+              textDirection: entry.paragraph.textDirection,
+              textScaler: entry.paragraph.textScaler,
+              maxLines: entry.paragraph.maxLines,
+            )..layout(maxWidth: entry.paragraph.constraints.maxWidth);
+            addTearDown(painter.dispose);
+            expect(
+              painter.computeLineMetrics().length,
+              1,
+              reason:
+                  '${entry.label} chip must stay single-line at ${size.width} scale=$scale',
+            );
+            final plainText = entry.paragraph.text.toPlainText();
+            final boxes = entry.paragraph.getBoxesForSelection(
+              TextSelection(baseOffset: 0, extentOffset: plainText.length),
+            );
+            expect(boxes, isNotEmpty);
+            expect(boxes.map((b) => b.top.round()).toSet().length, 1);
+          }
+          expect(
+            (tester.getCenter(allTextFinder).dy -
+                    tester.getCenter(queueTextFinder).dy)
+                .abs(),
+            lessThanOrEqualTo(1.5),
+            reason:
+                'View-mode chip labels must stay vertically aligned at ${size.width} scale=$scale',
+          );
+          expect(
+            (tester.getCenter(find.byKey(downloadsViewModeAllKey)).dy -
+                    tester.getCenter(find.byKey(downloadsViewModeQueueKey)).dy)
+                .abs(),
+            lessThanOrEqualTo(1.5),
+          );
+        }
+      }
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 12));

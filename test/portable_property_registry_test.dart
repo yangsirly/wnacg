@@ -33,7 +33,6 @@ void main() {
     const expectedSyncOnlyKeys = <String>{
       'recommend_tombstones_v1',
       'cloud_sync_device_meta_v1',
-      'lab_shared_reading_lists_meta_v1',
     };
 
     test('registry counts and shared key coverage match specification', () {
@@ -93,7 +92,7 @@ void main() {
       );
       expect(cloudSyncSettingsKeys, same(portableSettingsKeys));
       expect(cloudSyncReadablePropertyKeys.length, 84);
-      expect(localBackupAllowedPropertyKeys.length, 88);
+      expect(localBackupAllowedPropertyKeys.length, 89);
       expect(
         localBackupAllowedPropertyKeys,
         contains(portableDiscoveryStateKey),

@@ -715,6 +715,76 @@ class ReadingListStore {
     });
   }
 
+  /// Lazily writes back a newly hydrated [cover] URL into the rich metadata of
+  /// [workId] inside [listId] without altering work ordering or triggering
+  /// errors if metadata is unavailable.
+  Future<SavedReadingList?> updateWorkCover(
+    String listId,
+    int workId,
+    String cover, {
+    String? sourceHost,
+  }) {
+    final trimmedCover = cover.trim();
+    if (workId <= 0 || trimmedCover.isEmpty) {
+      return Future<SavedReadingList?>.value(null);
+    }
+    final targetHost = canonicalizeReadingListHost(sourceHost);
+    return _queue.run(() async {
+      final entries = await _readEntries();
+      final listIndex = entries.indexWhere((item) => item.id == listId);
+      if (listIndex < 0) {
+        return null;
+      }
+      final metaState = await _readMetaSafe();
+      if (metaState.corrupted) {
+        return null;
+      }
+      final hydrated = _hydrateEntry(entries[listIndex], metaState.data);
+      final itemIndex = hydrated.items.indexWhere(
+        (item) =>
+            item.id == workId &&
+            readingListHostsCompatible(item.sourceHost, targetHost),
+      );
+      if (itemIndex < 0) {
+        return null;
+      }
+      final existing = hydrated.items[itemIndex];
+      if (existing.cover.trim() == trimmedCover) {
+        return hydrated;
+      }
+      final nextItems = List<ReadingListWorkEntry>.of(hydrated.items);
+      nextItems[itemIndex] = ReadingListWorkEntry(
+        id: existing.id,
+        title: existing.title,
+        cover: trimmedCover,
+        sourceHost: existing.sourceHost,
+        savedAtMs: existing.savedAtMs,
+        pageCount: existing.pageCount,
+        tags: existing.tags,
+        listedDate: existing.listedDate,
+        batchLabel: existing.batchLabel,
+      );
+      final nextMeta = metaState.data.withList(
+        hydrated.id,
+        nextItems,
+        batchMeta: hydrated.batchMeta,
+      );
+      try {
+        await _writeMeta(nextMeta);
+      } catch (_) {
+        return null;
+      }
+      _bumpRevision();
+      return SavedReadingList(
+        id: hydrated.id,
+        name: hydrated.name,
+        works: hydrated.works,
+        items: nextItems,
+        batchMeta: hydrated.batchMeta,
+      );
+    });
+  }
+
   Future<({SavedReadingList list, bool metaPersisted, String? metaError})>
   _persistListUpdate({
     required List<_StoredList> entries,

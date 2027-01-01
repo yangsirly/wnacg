@@ -238,7 +238,12 @@ void main() {
         expect(cleared.enabled, isFalse);
         expect(cleared.hasAnyData, isFalse);
         expect(kv.values[labTagRecommendPropertyKey] ?? '', isEmpty);
-        expect(kv.writeCalls, writesWhileClearBlocked);
+        // Only the blocked clear write plus its explicit clearedAt tombstone.
+        expect(kv.writeCalls, writesWhileClearBlocked + 1);
+        expect(
+          kv.values['${recommendTombstonesKeyPrefix}guest'],
+          contains('"clearedAt":1700000100000'),
+        );
         final reloaded = (await store.inspectState()).state;
         expect(reloaded.enabled, isFalse);
         expect(reloaded.hasAnyData, isFalse);
@@ -318,8 +323,13 @@ void main() {
         expect(cleared.enabled, isFalse);
         expect(cleared.hasAnyData, isFalse);
         expect(kv.values[labTagRecommendPropertyKey] ?? '', isEmpty);
-        // Only the blocked save already counted plus the clear write itself.
-        expect(kv.writeCalls, writesWhileSaveBlocked + 1);
+        // Only the blocked save already counted plus the clear write and its
+        // explicit clearedAt tombstone.
+        expect(kv.writeCalls, writesWhileSaveBlocked + 2);
+        expect(
+          kv.values['${recommendTombstonesKeyPrefix}guest'],
+          contains('"clearedAt":1700000200000'),
+        );
         expect((await store.inspectState()).state.hasAnyData, isFalse);
 
         final reenabled = await store.setEnabled(true);

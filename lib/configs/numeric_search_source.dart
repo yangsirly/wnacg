@@ -56,9 +56,13 @@ NumericSearchSource parseNumericSearchSource(String raw) {
 }
 
 Future<void> initNumericSearchSource() async {
-  _value = parseNumericSearchSource(
+  final next = parseNumericSearchSource(
     await methods.loadProperty(k: numericSearchSourcePropertyKey),
   );
+  if (_value != next) {
+    _value = next;
+    numericSearchSourceEvent.value++;
+  }
 }
 
 Widget numericSearchSourceSetting() {

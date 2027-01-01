@@ -1117,14 +1117,19 @@ void main() {
         final afterCorrupt = (await store.inspectState()).state;
         expect(afterCorrupt.enabled, isTrue);
 
-        // clearAndDisable removes the tombstone key.
+        // clearAndDisable removes per-item tombstones and records only an
+        // explicit clearedAt marker so cloud sync distinguishes user clear
+        // from an accidental bare empty string.
         await store.clearAndDisable();
-        expect(
-          await storage.readProperty(
-            '$recommendTombstonesKeyPrefix$newScopeId',
-          ),
-          isEmpty,
+        final clearedTombstoneRaw = await storage.readProperty(
+          '$recommendTombstonesKeyPrefix$newScopeId',
         );
+        final clearedTombstone =
+            jsonDecode(clearedTombstoneRaw) as Map<String, Object?>;
+        expect(clearedTombstone['v'], 1);
+        expect(clearedTombstone['clearedAt'], isA<int>());
+        expect((clearedTombstone['clearedAt'] as int) > 0, isTrue);
+        expect(clearedTombstone.keys, unorderedEquals(<String>['v', 'clearedAt']));
       },
     );
   });

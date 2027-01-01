@@ -16,6 +16,7 @@ import 'full_screen_page_number.dart';
 import 'gesture_speed.dart';
 import 'image_cache_limit.dart';
 import 'no_reader_anime.dart';
+import 'numeric_search_source.dart';
 import 'pager_column_number.dart';
 import 'pager_controller_mode.dart';
 import 'pager_view_mode.dart';
@@ -103,6 +104,7 @@ Future<void> initRestorablePreferenceConfigs() async {
   await initAutoDeleteReadDownloads();
   await initImageCacheLimitConfig();
   await initSearchExclusionTemplates();
+  await initNumericSearchSource();
 }
 
 /// Reloads in-memory preference modules and cached lab state after a local
@@ -166,6 +168,7 @@ Future<void> reloadRestoredConfigs({
       reloadAutoDeleteReadDownloads,
       reloadImageCacheLimitConfig,
       reloadSearchExclusionTemplates,
+      initNumericSearchSource,
       reloadReadingStatsEnabled,
       feedNetwork.reloadAllowMobilePreload,
       feedNetwork.reloadDownloadOnlyWifi,

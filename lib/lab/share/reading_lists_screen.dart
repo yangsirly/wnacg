@@ -13,7 +13,8 @@ import 'package:wnacg/lab/recommend/recommend_controller.dart'
 import 'package:wnacg/screens/batch_favorite_screen.dart';
 import 'package:wnacg/screens/comic_info_screen.dart';
 import 'package:wnacg/screens/components/batch_download_helper.dart';
-import 'package:wnacg/screens/components/images.dart' show ComicImage;
+import 'package:wnacg/screens/components/unified_comic_cover.dart'
+    show UnifiedComicCover, UnifiedCoverHydrator;
 import 'package:wnacg/screens/favorite_import_screen.dart';
 
 import 'reading_list_codec.dart';
@@ -136,6 +137,7 @@ class ReadingListsScreen extends StatefulWidget {
   final BatchDownloadStatusLookup? batchDownloadStatusLookupForTest;
   final BatchDownloadPusher? batchDownloadPusherForTest;
   final FeedNetworkPolicy? networkPolicyForTest;
+  final UnifiedCoverHydrator? coverHydratorForTest;
 
   const ReadingListsScreen({
     super.key,
@@ -147,6 +149,7 @@ class ReadingListsScreen extends StatefulWidget {
     @visibleForTesting this.batchDownloadStatusLookupForTest,
     @visibleForTesting this.batchDownloadPusherForTest,
     @visibleForTesting this.networkPolicyForTest,
+    @visibleForTesting this.coverHydratorForTest,
   });
 
   @override
@@ -774,6 +777,10 @@ class _ReadingListsScreenState extends State<ReadingListsScreen> {
               widget.batchDownloadStatusLookupForTest,
           batchDownloadPusherForTest: widget.batchDownloadPusherForTest,
           networkPolicyForTest: widget.networkPolicyForTest,
+          coverHydratorForTest: widget.coverHydratorForTest,
+          enableRemoteCoverHydration:
+              widget.storeForTest == null ||
+              widget.coverHydratorForTest != null,
           onListChanged: (updated) {
             if (!mounted) {
               return;
@@ -1602,6 +1609,8 @@ class _SavedReadingListDetailPage extends StatefulWidget {
     this.batchDownloadStatusLookupForTest,
     this.batchDownloadPusherForTest,
     this.networkPolicyForTest,
+    this.coverHydratorForTest,
+    this.enableRemoteCoverHydration = true,
     this.onListChanged,
   });
 
@@ -1612,6 +1621,8 @@ class _SavedReadingListDetailPage extends StatefulWidget {
   final BatchDownloadStatusLookup? batchDownloadStatusLookupForTest;
   final BatchDownloadPusher? batchDownloadPusherForTest;
   final FeedNetworkPolicy? networkPolicyForTest;
+  final UnifiedCoverHydrator? coverHydratorForTest;
+  final bool enableRemoteCoverHydration;
   final ValueChanged<SavedReadingList>? onListChanged;
 
   @override
@@ -2338,34 +2349,43 @@ class _SavedReadingListDetailPageState
   }
 
   Widget _buildWorkCover(BuildContext context, ReadingListWorkEntry entry) {
-    final cs = Theme.of(context).colorScheme;
-    final url = entry.cover.trim();
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(6),
-      child: SizedBox(
-        width: 52,
-        height: 70,
-        child: url.isEmpty
-            ? DecoratedBox(
-                decoration: BoxDecoration(color: cs.surfaceContainerHighest),
-                child: Center(
-                  child: Icon(
-                    Icons.menu_book_outlined,
-                    size: 22,
-                    color: cs.onSurfaceVariant,
-                  ),
-                ),
-              )
-            : ComicImage(
-                url: url,
-                width: 52,
-                height: 70,
-                enableLongPressMenu: false,
-                resizeToDisplay: true,
-                cancelWhenInactive: true,
-              ),
-      ),
+    return UnifiedComicCover(
+      comicId: entry.id,
+      coverUrl: entry.cover,
+      width: 52,
+      height: 70,
+      placeholderIcon: Icons.menu_book_outlined,
+      placeholderIconSize: 22,
+      enableLocalDbLookup: widget.enableRemoteCoverHydration,
+      enableRemoteHydration: widget.enableRemoteCoverHydration,
+      hydrator: widget.coverHydratorForTest,
+      onCoverHydrated: (hydratedUrl) {
+        unawaited(_persistHydratedCover(entry, hydratedUrl));
+      },
     );
+  }
+
+  Future<void> _persistHydratedCover(
+    ReadingListWorkEntry entry,
+    String hydratedUrl,
+  ) async {
+    try {
+      final updated = await widget.store.updateWorkCover(
+        _list.id,
+        entry.id,
+        hydratedUrl,
+        sourceHost: entry.sourceHost.isEmpty ? null : entry.sourceHost,
+      );
+      if (updated == null || !mounted) {
+        return;
+      }
+      widget.onListChanged?.call(updated);
+      setState(() {
+        _list = updated;
+      });
+    } catch (_) {
+      // Best-effort metadata cache write-back; keep rendered cover intact.
+    }
   }
 }
 

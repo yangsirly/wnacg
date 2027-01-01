@@ -47,6 +47,8 @@ class _StoredBucket {
 
 class _RegressionSyncServer extends http.BaseClient {
   final Map<String, _StoredBucket> blobs = <String, _StoredBucket>{};
+  final Map<String, String> pairBlobs = <String, String>{};
+  int _nextPairCode = 654321;
   final Set<String> failWithClientException = <String>{};
   final Set<String> failPutWithClientException = <String>{};
   final String token = 'regression-token-123';
@@ -71,6 +73,27 @@ class _RegressionSyncServer extends http.BaseClient {
     }
     if (request.method == 'DELETE' && path == '/v1/session') {
       return http.StreamedResponse(const Stream<List<int>>.empty(), 204);
+    }
+    if (request.method == 'POST' && path == '/v1/pair') {
+      final bytes = await request.finalize().toBytes();
+      final body = jsonDecode(utf8.decode(bytes)) as Map<String, Object?>;
+      final action = body['action'] as String?;
+      if (action == 'create') {
+        final code = (_nextPairCode++).toString().padLeft(6, '0');
+        return _json(200, <String, Object?>{'code': code});
+      }
+      if (action == 'offer') {
+        pairBlobs[body['code']! as String] = body['blob']! as String;
+        return _json(200, const <String, Object?>{'ok': true});
+      }
+      if (action == 'redeem') {
+        final code = body['code']! as String;
+        final blob = pairBlobs.remove(code);
+        if (blob == null) {
+          return _json(404, const <String, Object?>{'error': 'not_found'});
+        }
+        return _json(200, <String, Object?>{'blob': blob});
+      }
     }
     if (path.startsWith('/v1/buckets/')) {
       final name = path.substring('/v1/buckets/'.length);
@@ -1416,6 +1439,194 @@ void main() {
         await controller.overwriteCloudWithCurrentKey();
         expect(controller.error, isNotNull);
         expect(local.metaWriteCount, greaterThanOrEqualTo(1));
+      },
+    );
+
+    test(
+      'joinWithPairCode persists cloud wrapped_key when cloud already has buckets',
+      () async {
+        final server = _RegressionSyncServer();
+        final clock = _RegressionClock();
+
+        CloudSyncController makeController(
+          MemoryCloudSyncSecretStore secrets,
+          MemoryCloudSyncLocalStore local,
+        ) {
+          return CloudSyncController(
+            secrets: secrets,
+            local: local,
+            clock: clock,
+            connectivity: _RegressionConnectivity(),
+            loginReader: () async => const CloudSyncLogin(
+              loggedIn: true,
+              nicename: 'TestUser',
+              origin: 'https://www.wnacg.buzz',
+              cookie: 'wnacg=cookie',
+            ),
+            httpClient: server,
+            cryptoWorker: const CloudSyncCryptoWorker.inline(),
+          );
+        }
+
+        // Device A enables sync and uploads a bucket with a valid wrapped_key.
+        final secretsA = MemoryCloudSyncSecretStore();
+        final localA = MemoryCloudSyncLocalStore()
+          ..properties['showViewedMark'] = 'true';
+        final deviceA = makeController(secretsA, localA);
+        await deviceA.load();
+        await deviceA.setServerUrl('https://sync.example');
+        await deviceA.setEnabled(true);
+        await deviceA.confirmRecoverySaved();
+        await deviceA.syncNow();
+        expect(deviceA.error, isNull);
+        final expectedWrappedB64 = await secretsA.read(cloudSyncWrappedKeyName);
+        expect(expectedWrappedB64, isNotNull);
+        expect(expectedWrappedB64, isNotEmpty);
+
+        // Device B joins via pair code and must immediately persist wrapped_key.
+        await deviceA.showPairCode();
+        final pairCode = deviceA.pairCode!;
+        final secretsB = MemoryCloudSyncSecretStore();
+        final localB = MemoryCloudSyncLocalStore();
+        final deviceB = makeController(secretsB, localB);
+        await deviceB.load();
+        await deviceB.setServerUrl('https://sync.example');
+        await deviceB.joinWithPairCode(pairCode);
+        expect(deviceB.error, isNull);
+        expect(
+          await secretsB.read(cloudSyncWrappedKeyName),
+          expectedWrappedB64,
+        );
+
+        // Subsequent upload from paired Device B preserves non-empty wrapped_key.
+        clock.advance(const Duration(seconds: 10));
+        localB.properties['showViewedMark'] = 'false';
+        await deviceB.syncNow();
+        expect(deviceB.error, isNull);
+        final uploadedWrapped = peekCloudSyncWrappedKey(
+          server.blobs['settings']!.ciphertext,
+        );
+        expect(uploadedWrapped, isNotEmpty);
+        expect(base64Encode(uploadedWrapped), expectedWrappedB64);
+      },
+    );
+
+    test(
+      'joinWithPairCode refuses to upload wrapLen==0 envelopes when cloud has no wrapped_key',
+      () async {
+        final server = _RegressionSyncServer();
+        final clock = _RegressionClock();
+
+        CloudSyncController makeController(
+          MemoryCloudSyncSecretStore secrets,
+          MemoryCloudSyncLocalStore local,
+        ) {
+          return CloudSyncController(
+            secrets: secrets,
+            local: local,
+            clock: clock,
+            connectivity: _RegressionConnectivity(),
+            loginReader: () async => const CloudSyncLogin(
+              loggedIn: true,
+              nicename: 'TestUser',
+              origin: 'https://www.wnacg.buzz',
+              cookie: 'wnacg=cookie',
+            ),
+            httpClient: server,
+            cryptoWorker: const CloudSyncCryptoWorker.inline(),
+          );
+        }
+
+        // Device A enables sync and generates a pair code BEFORE uploading any bucket.
+        final secretsA = MemoryCloudSyncSecretStore();
+        final localA = MemoryCloudSyncLocalStore()
+          ..properties['showViewedMark'] = 'true';
+        final deviceA = makeController(secretsA, localA);
+        await deviceA.load();
+        await deviceA.setServerUrl('https://sync.example');
+        await deviceA.setEnabled(true);
+        await deviceA.confirmRecoverySaved();
+        await deviceA.showPairCode();
+        final pairCode = deviceA.pairCode!;
+        expect(server.blobs, isEmpty);
+
+        // Device B joins while cloud is still empty -> wrapped_key stays empty.
+        final secretsB = MemoryCloudSyncSecretStore();
+        final localB = MemoryCloudSyncLocalStore()
+          ..properties['showViewedMark'] = 'false';
+        final deviceB = makeController(secretsB, localB);
+        await deviceB.load();
+        await deviceB.setServerUrl('https://sync.example');
+        await deviceB.joinWithPairCode(pairCode);
+        expect(deviceB.error, isNull);
+        expect(await secretsB.read(cloudSyncWrappedKeyName), isNull);
+        expect(server.putCount, 0);
+
+        // Device B attempts syncNow() and overwriteCloudWithCurrentKey():
+        // both must refuse to upload wrapLen == 0 envelopes.
+        await deviceB.syncNow();
+        expect(deviceB.error, isNotNull);
+        expect(deviceB.error, contains('首次云同步'));
+        expect(server.putCount, 0);
+        expect(server.blobs, isEmpty);
+
+        await deviceB.overwriteCloudWithCurrentKey();
+        expect(deviceB.error, isNotNull);
+        expect(deviceB.error, contains('首次云同步'));
+        expect(server.putCount, 0);
+        expect(server.blobs, isEmpty);
+
+        // Once Device A completes its first sync, Device B probes cloud wrapped_key,
+        // persists it, and uploads normally with non-empty wrapped_key.
+        await deviceA.syncNow();
+        expect(deviceA.error, isNull);
+        final expectedWrappedB64 = await secretsA.read(cloudSyncWrappedKeyName);
+
+        clock.advance(const Duration(seconds: 10));
+        localB.properties['showViewedMark'] = 'false';
+        await deviceB.syncNow();
+        expect(deviceB.error, isNull);
+        expect(
+          await secretsB.read(cloudSyncWrappedKeyName),
+          expectedWrappedB64,
+        );
+        final uploadedWrapped = peekCloudSyncWrappedKey(
+          server.blobs['settings']!.ciphertext,
+        );
+        expect(uploadedWrapped, isNotEmpty);
+        expect(base64Encode(uploadedWrapped), expectedWrappedB64);
+      },
+    );
+
+    test(
+      'restoreWithRecoveryCode surfaces first-backup and mirror-switch guidance when all 8 buckets 404',
+      () async {
+        final server = _RegressionSyncServer();
+        final clock = _RegressionClock();
+        final controller = CloudSyncController(
+          secrets: MemoryCloudSyncSecretStore(),
+          local: MemoryCloudSyncLocalStore(),
+          clock: clock,
+          connectivity: _RegressionConnectivity(),
+          loginReader: () async => const CloudSyncLogin(
+            loggedIn: true,
+            nicename: 'TestUser',
+            origin: 'https://www.wnacg.buzz',
+            cookie: 'wnacg=cookie',
+          ),
+          httpClient: server,
+          cryptoWorker: const CloudSyncCryptoWorker.inline(),
+        );
+        await controller.load();
+        await controller.setServerUrl('https://sync.example');
+        await controller.restoreWithRecoveryCode(generateRecoveryCode());
+
+        expect(controller.error, isNotNull);
+        expect(controller.error, contains('云端还没有可恢复的数据密钥'));
+        expect(controller.error, contains('首次云备份'));
+        expect(controller.error, contains('站点分流'));
+        expect(controller.error, contains('官网账号'));
+        expect(server.getCount, cloudSyncBucketNames.length);
       },
     );
   });

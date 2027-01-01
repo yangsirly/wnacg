@@ -109,12 +109,14 @@ void main() {
     );
 
     test(
-      'recover migrated rows only for missing metadata in their own scope',
+      'recover migrated rows for missing or bare-empty metadata in own scope, but respect explicit clear tombstone',
       () async {
         var scope = 'a';
+        var now = 500;
         final store = RecommendStore(
           scopeProvider: () => scope,
           legacyOriginScopesProvider: () => [],
+          nowMs: () => now,
         );
         final id = store.currentAccountScope;
         await storage.replaceRecommendFeedbackScope(id, [
@@ -135,8 +137,38 @@ void main() {
         scope = 'b';
         expect((await store.inspectState()).state.feedback, isEmpty);
         scope = 'a';
+        // Bare empty string without an explicit clear tombstone still recovers
+        // same-scope SQLite feedback rows.
         await storage.writeProperty(store.currentStorageKey, '');
+        store.invalidateMemoryCache();
+        final recoveredBareEmpty = (await store.inspectState()).state;
+        expect(recoveredBareEmpty.enabled, isFalse);
+        expect(recoveredBareEmpty.feedback.keys, contains(42));
+        expect(recoveredBareEmpty.otherStyles['s3']!.feedback.keys, contains(42));
+
+        // Explicit clear tombstone blocks SQLite reconstruction even if rows exist.
+        await storage.writeProperty(
+          '$recommendTombstonesKeyPrefix$id',
+          jsonEncode(<String, Object?>{'v': 1, 'clearedAt': 600}),
+        );
+        store.invalidateMemoryCache();
         expect((await store.inspectState()).state.feedback, isEmpty);
+
+        // User-triggered clearAndDisable writes explicit clearedAt and blocks
+        // resurrection, while re-enabling clears the stale clearedAt marker.
+        await store.clearAndDisable();
+        final rawTombstone = await storage.readProperty(
+          '$recommendTombstonesKeyPrefix$id',
+        );
+        expect(parseRecommendExplicitClearedAt(rawTombstone), 500);
+        expect((await store.inspectState()).state.feedback, isEmpty);
+
+        now = 700;
+        await store.setEnabled(true);
+        final afterReEnableTombstone = await storage.readProperty(
+          '$recommendTombstonesKeyPrefix$id',
+        );
+        expect(parseRecommendExplicitClearedAt(afterReEnableTombstone), 0);
       },
     );
 
@@ -1398,6 +1430,182 @@ void main() {
         );
         expect(await storage.readRecommendFeedbackRows(scopeId), isEmpty);
         expect(await storage.readProperty(flagKey), equals(''));
+      },
+    );
+
+    test(
+      'merge-mode restore overlays SQLite feedback when local lab_tag_recommend_v1 property is empty and no tombstone exists',
+      () async {
+        const accountScope =
+            'https://example.invalid::uid=empty_prop_sqlite_overlay';
+        final scopeId = recommendAccountScopeId(accountScope);
+        final recommendKey = recommendStorageKeyForScope(accountScope);
+        final backupEngine = LocalBackupEngine(
+          scopeProvider: () => accountScope,
+        );
+
+        // Build a valid backup containing feedback for workId 702.
+        final seedStore = RecommendStore(
+          scopeProvider: () => accountScope,
+          legacyOriginScopesProvider: () => const <String>[],
+          nowMs: () => 70000,
+        );
+        await seedStore.setEnabled(true);
+        await seedStore.setFeedback(
+          workId: 702,
+          vote: TagFeedbackVote.like,
+          tags: const <String>['科幻'],
+        );
+        final backupBytes = await backupEngine.exportBackup(
+          categories: const <LocalBackupCategory>{
+            LocalBackupCategory.recommendStyles,
+          },
+        );
+
+        // Simulate local state where recommend_feedback SQLite has migrated
+        // same-scope record (workId 701) while lab_tag_recommend_v1 is empty
+        // and no explicit clear tombstone exists.
+        await storage.writeProperty(recommendKey, '');
+        await storage.replaceRecommendFeedbackScope(scopeId, <
+          storage.RecommendFeedbackRow
+        >[
+          storage.RecommendFeedbackRow(
+            accountScope: scopeId,
+            styleId: 'default',
+            workId: 701,
+            vote: -1,
+            tagsJson: jsonEncode(const <String>['恐怖']),
+            updatedAt: 71000,
+          ),
+        ]);
+
+        final preview = await backupEngine.previewBackup(backupBytes);
+        await backupEngine.restoreBackup(
+          preview,
+          confirmed: true,
+          categories: const <LocalBackupCategory>{
+            LocalBackupCategory.recommendStyles,
+          },
+        );
+
+        // Both the pre-existing SQLite feedback (701) and the imported
+        // backup feedback (702) must be preserved and merged.
+        final mergedRows = await storage.readRecommendFeedbackRows(scopeId);
+        expect(
+          mergedRows
+              .map((r) => '${r.styleId}:${r.workId}:${r.vote}')
+              .toSet(),
+          equals(<String>{'default:701:-1', 'default:702:1'}),
+        );
+
+        final reloaded = (await RecommendStore(
+          scopeProvider: () => accountScope,
+          legacyOriginScopesProvider: () => const <String>[],
+        ).inspectState()).state;
+        expect(reloaded.feedback.keys, containsAll(<int>[701, 702]));
+        expect(reloaded.feedback[701]?.vote, TagFeedbackVote.dislike);
+        expect(reloaded.feedback[702]?.vote, TagFeedbackVote.like);
+      },
+    );
+
+    test(
+      'merge-mode applyBackup respects explicit clear tombstone and overwrite mode still replaces SQLite feedback when property is empty',
+      () async {
+        const accountScope =
+            'https://example.invalid::uid=empty_prop_tombstone_and_overwrite';
+        final scopeId = recommendAccountScopeId(accountScope);
+        final recommendKey = recommendStorageKeyForScope(accountScope);
+        final incomingDoc = jsonEncode(<String, Object?>{
+          'v': 2,
+          'enabled': true,
+          'activeStyleId': 'default',
+          'styles': <Map<String, Object?>>[
+            <String, Object?>{
+              'id': 'default',
+              'name': '综合',
+              'feedback': <String, Object?>{
+                '802': <String, Object?>{
+                  'v': 1,
+                  'tags': <String>['恋爱'],
+                  'at': 80000,
+                },
+              },
+            },
+          ],
+        });
+
+        // 1. Empty property + explicit clear tombstone -> existing SQLite row
+        // must NOT be overlaid into mergeProperty's `existing` argument.
+        await storage.writeProperty(recommendKey, '');
+        await storage.writeProperty(
+          'recommend_tombstones_v1_$scopeId',
+          jsonEncode(<String, Object?>{'v': 1, 'clearedAt': 79000}),
+        );
+        await storage.replaceRecommendFeedbackScope(scopeId, <
+          storage.RecommendFeedbackRow
+        >[
+          storage.RecommendFeedbackRow(
+            accountScope: scopeId,
+            styleId: 'default',
+            workId: 801,
+            vote: 1,
+            tagsJson: jsonEncode(const <String>['校园']),
+            updatedAt: 78000,
+          ),
+        ]);
+
+        String? seenExistingWithTombstone;
+        await storage.applyBackup(
+          history: const <storage.StorageBackupHistoryEntry>[],
+          properties: <String, String>{recommendKey: incomingDoc},
+          mergeProperties: <String, String? Function(String?, String)>{
+            recommendKey: (existing, incoming) {
+              seenExistingWithTombstone = existing;
+              return incoming;
+            },
+          },
+          recommendPropertyKey: recommendKey,
+          recommendAccountScope: scopeId,
+        );
+        expect(seenExistingWithTombstone, equals(''));
+        final rowsAfterTombstone = await storage.readRecommendFeedbackRows(
+          scopeId,
+        );
+        expect(
+          rowsAfterTombstone.map((r) => r.workId).toSet(),
+          equals(<int>{802}),
+        );
+
+        // 2. Overwrite mode (no mergeProperties) without tombstone -> replaces
+        // existing SQLite feedback with incoming backup payload.
+        await storage.writeProperty('recommend_tombstones_v1_$scopeId', '');
+        await storage.writeProperty(recommendKey, '');
+        await storage.replaceRecommendFeedbackScope(scopeId, <
+          storage.RecommendFeedbackRow
+        >[
+          storage.RecommendFeedbackRow(
+            accountScope: scopeId,
+            styleId: 'default',
+            workId: 803,
+            vote: -1,
+            tagsJson: jsonEncode(const <String>['悬疑']),
+            updatedAt: 81000,
+          ),
+        ]);
+
+        await storage.applyBackup(
+          history: const <storage.StorageBackupHistoryEntry>[],
+          properties: <String, String>{recommendKey: incomingDoc},
+          recommendPropertyKey: recommendKey,
+          recommendAccountScope: scopeId,
+        );
+        final rowsAfterOverwrite = await storage.readRecommendFeedbackRows(
+          scopeId,
+        );
+        expect(
+          rowsAfterOverwrite.map((r) => r.workId).toSet(),
+          equals(<int>{802}),
+        );
       },
     );
   });

@@ -40,6 +40,7 @@ const List<String> _fullDownloadColumns = <String>[
 
 const List<String> _shelfDownloadColumns = <String>[
   'id',
+  'cover',
   'title',
   'status',
   'cover_download',
@@ -76,14 +77,13 @@ const List<String> _fullHistoryColumns = <String>[
 const List<String> _shelfHistoryColumns = <String>[
   'comic_id',
   'title',
-  "CASE WHEN title = '' THEN cover ELSE '' END AS cover",
+  'cover',
   'last_page',
   'viewed_at',
 ];
 
 const String _shelfHistorySelectClause =
-    "comic_id, title, CASE WHEN title = '' THEN cover ELSE '' END AS cover, "
-    'last_page, viewed_at';
+    'comic_id, title, cover, last_page, viewed_at';
 
 const List<String> _projectedHistoryColumns = <String>[
   'comic_id',
@@ -959,7 +959,7 @@ class SqliteShelfRepository implements ShelfRepository {
     return ShelfDownloadRecord(
       id: _asInt(row['id']),
       host: '',
-      cover: '',
+      cover: _asString(row['cover']),
       title: _asString(row['title']),
       status: _asInt(row['status']),
       coverDownload: _asBool(row['cover_download']),

@@ -230,6 +230,69 @@ def is_origin_allowed(origin: str, allowed_origins: tuple[str, ...] | None) -> b
     return False
 
 
+_OFFICIAL_MIRROR_APEX_HOSTS = frozenset(
+    {
+        "wnacg.buzz",
+        "wnacg.site",
+        "wnacg.com",
+        "wnacg.org",
+        "wnacg.ru",
+        "wnacg.cc",
+        "wnacg05.cc",
+        "wn01.cfd",
+        "wn01.shop",
+        "wn07.ru",
+        "cloudwn.shop",
+        "wnmanga.shop",
+        "wnacg01.link",
+        "wnacg02.link",
+    }
+)
+
+
+def parse_canonical_mirror_hosts(raw: str | None) -> tuple[str, ...]:
+    """Parse comma-separated extra official mirror hostnames or suffixes (*.suffix / .suffix)."""
+    try:
+        return parse_allowed_origins(raw)
+    except ValueError as exc:
+        raise ValueError("bad_canonical_mirror_hosts") from exc
+
+
+def is_official_wnacg_mirror_origin(
+    origin: object,
+    extra_mirror_hosts: tuple[str, ...] | None = None,
+) -> bool:
+    """Return True if origin is a canonical https origin in the official wnacg mirror family."""
+    if not isinstance(origin, str):
+        return False
+    trimmed = origin.strip()
+    if trimmed == "" or any(ch.isspace() for ch in trimmed) or "\\" in trimmed:
+        return False
+    parts = urllib.parse.urlsplit(trimmed)
+    if parts.scheme != "https" or not parts.hostname:
+        return False
+    if parts.username or parts.password or parts.query or parts.fragment:
+        return False
+    if parts.path not in ("", "/"):
+        return False
+    try:
+        port = parts.port
+    except ValueError:
+        return False
+    if port is not None and port != 443:
+        return False
+    host = parts.hostname.lower()
+    canonical = f"https://{host}"
+    if extra_mirror_hosts and is_origin_allowed(canonical, extra_mirror_hosts):
+        return True
+    base = host
+    if base.startswith("www."):
+        base = base[4:]
+    elif base.startswith("m."):
+        base = base[2:]
+    return base in _OFFICIAL_MIRROR_APEX_HOSTS
+
+
 def parse_origin(raw: object, allowed_origins: tuple[str, ...] | None = None) -> str:
     """Return a canonical https origin, or raise VerifyError('bad_origin' / 'origin_not_allowed')."""
     if not isinstance(raw, str):
@@ -699,6 +762,12 @@ def _interpret(origin: str, fetched: _Fetched) -> VerifiedLogin:
         raise VerifyError("cloudflare")
     if _meta_cross_origin(origin, fetched.body):
         raise VerifyError("cross_origin")
+    if fetched.status == 429:
+        raise VerifyError("cloudflare")
+    if fetched.status == 403 and not signals.login_form:
+        raise VerifyError("cloudflare")
+    if 500 <= fetched.status < 600:
+        raise VerifyError("upstream")
     if fetched.status != 200:
         raise VerifyError("not_logged_in")
     if signals.nicename:

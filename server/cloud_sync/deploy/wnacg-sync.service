@@ -20,10 +20,21 @@ Environment=WNACG_SYNC_DATA_DIR=/var/lib/wnacg-sync
 # Allowed login origins (comma-separated hostnames or *.suffix / .suffix).
 # Leave empty to accept any public HTTPS origin.
 # Environment=WNACG_SYNC_ALLOWED_ORIGINS=wnacg.com,*.wnacg.com
+# Optional extra official mirror hosts or suffixes (*.suffix / .suffix) merged into
+# the built-in official wnacg mirror family for cross-mirror account continuity.
+# Environment=WNACG_SYNC_CANONICAL_MIRROR_HOSTS=
 # Global SQLite blob storage quota in bytes (default 536870912 = 512 MiB; 0 disables).
 # Environment=WNACG_SYNC_MAX_DB_BYTES=536870912
 # Maximum registered sync accounts (default 1000; 0 disables).
 # Environment=WNACG_SYNC_MAX_USERS=1000
+# Per-bucket overwrite history snapshots (default 5; 0 disables).
+# Environment=WNACG_SYNC_HISTORY_MAX_PER_BUCKET=5
+# Per-bucket pre-shrink snapshots kept independently (default 3; 0 disables).
+# Environment=WNACG_SYNC_PRESHRINK_MAX_PER_BUCKET=3
+# Built-in daily SQLite hot backup retention in days (default 14; 0 disables).
+# Environment=WNACG_SYNC_BACKUP_RETENTION_DAYS=14
+# Backup scheduler check interval in seconds (default 86400).
+# Environment=WNACG_SYNC_BACKUP_INTERVAL_SEC=86400
 # Login check only. HTTP CONNECT, not SOCKS. Stable listener on this host.
 # Environment=WNACG_SYNC_VERIFY_PROXY=http://127.0.0.1:8080
 ExecStart=/usr/bin/python3 -B /opt/wnacg-sync/wnacg_sync.py

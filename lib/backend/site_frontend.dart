@@ -95,7 +95,7 @@ Future<UploaderComicResult> fetchUploaderComicPage({
     maxRedirects: 0,
     client: client,
   );
-  return runSiteHtmlParse(
+  final result = await runSiteHtmlParse(
     _parseUploaderComicListTask,
     _UploaderComicListParseRequest(
       html: response.body,
@@ -107,6 +107,8 @@ Future<UploaderComicResult> fetchUploaderComicPage({
     ),
     html: response.body,
   );
+  _registerObservedComicCovers(result.page.comics);
+  return result;
 }
 
 class _UploaderComicListParseRequest {
@@ -474,6 +476,82 @@ const _previewImageAttributes = <String>['src', 'data-original', 'data-src'];
 /// regardless of which site mirror is currently selected.
 const Set<String> _verifiedImageCdnRootDomains = <String>{'wnimg2.cfd'};
 
+/// Maximum number of runtime-observed official site image hosts retained in
+/// memory.
+const int _maxObservedSiteImageHosts = 32;
+
+final LinkedHashSet<String> _observedSiteImageHosts = LinkedHashSet<String>();
+
+/// Registers a validated public HTTPS image host observed while parsing an
+/// official site response.
+///
+/// Only call this with URLs/hosts extracted from official site HTML or JS
+/// responses — never with untrusted external inputs. Returns `true` when the
+/// host passed validation and is recorded.
+bool registerObservedSiteImageHost(String urlOrHost) {
+  final trimmed = urlOrHost.trim();
+  if (trimmed.isEmpty ||
+      _controlCharPattern.hasMatch(trimmed) ||
+      _whitespacePattern.hasMatch(trimmed) ||
+      trimmed.contains('\\')) {
+    return false;
+  }
+
+  final String host;
+  if (trimmed.contains('://')) {
+    final parsed = Uri.tryParse(trimmed);
+    if (parsed == null ||
+        parsed.scheme.toLowerCase() != 'https' ||
+        parsed.userInfo.isNotEmpty ||
+        (parsed.hasPort && parsed.port != 443)) {
+      return false;
+    }
+    host = parsed.host.toLowerCase();
+  } else {
+    if (trimmed.startsWith('//') ||
+        trimmed.contains(':') ||
+        trimmed.contains('/') ||
+        trimmed.contains('?') ||
+        trimmed.contains('#')) {
+      return false;
+    }
+    host = trimmed.toLowerCase();
+  }
+
+  if (!isValidPublicImageHostname(host) ||
+      host.endsWith('.test') ||
+      host.endsWith('.invalid')) {
+    return false;
+  }
+
+  if (_observedSiteImageHosts.remove(host)) {
+    _observedSiteImageHosts.add(host);
+    return true;
+  }
+  if (_observedSiteImageHosts.length >= _maxObservedSiteImageHosts) {
+    _observedSiteImageHosts.remove(_observedSiteImageHosts.first);
+  }
+  _observedSiteImageHosts.add(host);
+  return true;
+}
+
+/// Clears runtime-observed site image hosts (for unit tests).
+void clearObservedSiteImageHostsForTest() {
+  _observedSiteImageHosts.clear();
+}
+
+/// Returns an unmodifiable snapshot of runtime-observed site image hosts.
+Set<String> observedSiteImageHostsSnapshot() =>
+    Set<String>.unmodifiable(_observedSiteImageHosts);
+
+void _registerObservedComicCovers(Iterable<ComicSimple> comics) {
+  for (final comic in comics) {
+    if (comic.cover.isNotEmpty) {
+      registerObservedSiteImageHost(comic.cover);
+    }
+  }
+}
+
 /// Two-label public suffixes that must never be widened when stripping `www.`.
 const Set<String> _twoLabelPublicSuffixes = <String>{
   'co.uk',
@@ -524,20 +602,25 @@ Set<String> deriveAllowedImageSiteDomains(String siteHost) {
   return allowed;
 }
 
-/// Returns whether a validated lowercase [host] matches [allowedSiteDomains]
-/// or a verified image CDN subdomain (`*.wnimg2.cfd`).
+/// Returns whether a validated lowercase [host] matches [allowedSiteDomains],
+/// a verified image CDN subdomain (`*.wnimg2.cfd`), or a runtime-observed
+/// official site image host.
 bool isAllowedSiteImageHost(String host, Set<String> allowedSiteDomains) {
+  final normalized = host.toLowerCase();
+  if (!isValidPublicImageHostname(normalized)) {
+    return false;
+  }
   for (final domain in allowedSiteDomains) {
-    if (host == domain || _isImageSubdomainOf(host, domain)) {
+    if (normalized == domain || _isImageSubdomainOf(normalized, domain)) {
       return true;
     }
   }
   for (final rootDomain in _verifiedImageCdnRootDomains) {
-    if (_isImageSubdomainOf(host, rootDomain)) {
+    if (_isImageSubdomainOf(normalized, rootDomain)) {
       return true;
     }
   }
-  return false;
+  return _observedSiteImageHosts.contains(normalized);
 }
 
 Set<String> _allowedPreviewSiteDomains(Uri baseUri) {
@@ -629,6 +712,15 @@ ComicPreviewResult _detailPreviewMetadata(
     if (isInsideBlockedAdNode(image) || _isLocallyHidden(image)) {
       continue;
     }
+    for (final attr in _previewImageAttributes) {
+      final value = image.attributes[attr];
+      if (value != null) {
+        final normalized = normalizeSiteImageUrl(value, baseUri: baseUri);
+        if (normalized != null) {
+          registerObservedSiteImageHost(normalized);
+        }
+      }
+    }
     for (final url in _previewImageUrls(image, baseUri)) {
       cover ??= url;
       usedImages.add(_previewImageKey(url));
@@ -639,10 +731,12 @@ ComicPreviewResult _detailPreviewMetadata(
         .querySelector('.Introduct_Sub #Cover img')
         ?.attributes['src'];
     if (src != null) {
-      cover = normalizePreviewImageUrl(
-        src.replaceFirst(RegExp(r'^////'), '//'),
-        baseUri: baseUri,
-      );
+      final cleanedSrc = src.replaceFirst(RegExp(r'^////'), '//');
+      final normalized = normalizeSiteImageUrl(cleanedSrc, baseUri: baseUri);
+      if (normalized != null) {
+        registerObservedSiteImageHost(normalized);
+      }
+      cover = normalizePreviewImageUrl(cleanedSrc, baseUri: baseUri);
     }
   }
   final thisPageRaw = cleanHtmlText(

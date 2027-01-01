@@ -19,6 +19,10 @@ const String _cloudKeyMismatchPassphraseMessage =
     '云端已存在其他密钥加密的数据（口令或恢复码不正确），已阻止上传以避免数据分裂。请重新输入原口令/恢复码，或确认用当前新口令覆盖云端全部旧数据。';
 const String _cloudKeyMismatchRandomMessage =
     '云端已存在其他密钥加密的数据，已阻止生成新密钥上传以避免数据分裂。请输入原口令/恢复码恢复，或确认用当前新密钥覆盖云端全部旧数据。';
+const String _missingCloudWrappedKeyMessage =
+    '云端还没有可恢复的数据密钥，请确认是否已完成过首次云备份，或切换过站点分流/官网账号';
+const String _missingLocalWrappedKeyUploadMessage =
+    '本机尚未获取到云端密钥包裹，已阻止上传以防数据无法恢复；请先在原设备完成首次云同步，或重新设置口令/恢复码';
 
 class CloudSyncController extends CloudSyncScreenModel {
   CloudSyncController({
@@ -545,7 +549,9 @@ class CloudSyncController extends CloudSyncScreenModel {
             wrapped = cloudWrapped;
           }
           if (wrapped.isEmpty) {
-            throw const CloudSyncCryptoException('云端还没有可恢复的数据密钥');
+            throw const CloudSyncCryptoException(
+              _missingCloudWrappedKeyMessage,
+            );
           }
           key = await _cryptoWorker.unwrapDataKeyWithSecret(
             wrapped: wrapped,
@@ -655,6 +661,16 @@ class CloudSyncController extends CloudSyncScreenModel {
             toSeal.add(
               CloudSyncSealDocumentInput(bucket: name, document: emptyDoc),
             );
+          }
+        }
+        if (toSeal.isNotEmpty) {
+          await _ensureWrappedKeyForUpload(
+            client: client,
+            expectedEpoch: capturedEpoch,
+            prefetchedRemoteBuckets: remoteBuckets,
+          );
+          if (_sessionEpoch != capturedEpoch) {
+            return;
           }
         }
         final sealedMap = await _cryptoWorker.sealDocuments(
@@ -834,20 +850,36 @@ class CloudSyncController extends CloudSyncScreenModel {
         if (_sessionEpoch != capturedEpoch) {
           return;
         }
-        _dataKey = key;
-        _clearPendingKey();
-        await secrets.write(
-          _secretKey(cloudSyncDataKeyName),
-          base64Encode(key),
+        await _commitActiveKey(
+          dataKey: key,
+          wrappedKey: Uint8List(0),
+          expectedEpoch: capturedEpoch,
         );
         if (_sessionEpoch != capturedEpoch) {
           return;
         }
-        needsRecoveryConfirm = false;
-        enabled = true;
+        final remoteBuckets = await _fetchRemoteBuckets(client);
+        if (_sessionEpoch != capturedEpoch) {
+          return;
+        }
+        final cloudWrapped = await _peekWrappedKeyFromBuckets(remoteBuckets);
+        if (_sessionEpoch != capturedEpoch) {
+          return;
+        }
+        if (cloudWrapped.isNotEmpty) {
+          _wrappedKey = cloudWrapped;
+          await secrets.write(
+            _secretKey(cloudSyncWrappedKeyName),
+            base64Encode(cloudWrapped),
+          );
+          if (_sessionEpoch != capturedEpoch) {
+            return;
+          }
+        }
         await _pullAll(
           uploadMerged: true,
           client: client,
+          prefetchedRemoteBuckets: remoteBuckets,
           expectedEpoch: capturedEpoch,
           expectedScope: capturedScope,
         );
@@ -1312,27 +1344,44 @@ class CloudSyncController extends CloudSyncScreenModel {
         _activeScope != null &&
         currentScope != _activeScope;
     if (scopeChanged) {
-      _activeScope = currentScope;
-    }
-    if (!scopeChanged) {
-      final existing = await secrets.read(
-        _secretKey(cloudSyncTokenName, scope: effectiveScope),
+      await handleAccountSessionChanged(
+        previousScope: _activeScope,
+        nextScope: currentScope,
       );
-      if (expectedEpoch != null && _sessionEpoch != expectedEpoch) {
-        return;
+      if (expectedEpoch == null) {
+        throw const CloudSyncProtocolException('账号已切换，请重新同步');
       }
-      if (existing != null && existing.isNotEmpty) {
-        client?.cacheToken(existing);
-        return;
-      }
+      return;
+    }
+    final existing = await secrets.read(
+      _secretKey(cloudSyncTokenName, scope: effectiveScope),
+    );
+    if (expectedEpoch != null && _sessionEpoch != expectedEpoch) {
+      return;
+    }
+    if (existing != null && existing.isNotEmpty) {
+      client?.cacheToken(existing);
+      return;
     }
     final login = await loginReader();
     if (expectedEpoch != null && _sessionEpoch != expectedEpoch) {
       return;
     }
+    final loginScope = _resolveScopeForLogin(login);
+    if (loginScope != null &&
+        _activeScope != null &&
+        loginScope != _activeScope) {
+      await handleAccountSessionChanged(
+        previousScope: _activeScope,
+        nextScope: loginScope,
+      );
+      if (expectedEpoch == null) {
+        throw const CloudSyncProtocolException('账号已切换，请重新同步');
+      }
+      return;
+    }
     loggedIn = login.loggedIn;
     nicename = login.nicename;
-    final loginScope = _resolveScopeForLogin(login);
     if (!login.loggedIn ||
         login.origin == null ||
         login.cookie == null ||
@@ -1395,13 +1444,18 @@ class CloudSyncController extends CloudSyncScreenModel {
       final rawDoc = documents[name] ?? <String, Object?>{};
       final rev = _revs[name] ?? 0;
       final isEmpty = cloudSyncBucketIsEmpty(name, rawDoc);
-      // A scope that has never written preferences has no deletion intent.
-      // Explicit clearAndDisable writes the key with an empty string.
-      final missingRecommend =
+      // Only an explicit clear marker (`cleared: true` with `clearedAt`) may
+      // clear remote recommend data. A missing key, bare empty string, or
+      // empty disabled shell without an explicit clear marker must never
+      // synthesize a remote clear and overwrite cloud preferences.
+      final hasExplicitClear =
+          rawDoc['cleared'] == true &&
+          rawDoc['clearedAt'] is int &&
+          (rawDoc['clearedAt'] as int) > 0;
+      final unconfirmedEmptyRecommend =
           (name == 'recommend' || name == 'recommend_folder') &&
-          !snapshot.properties.containsKey(cloudSyncRecommendKey) &&
-          rawDoc['cleared'] != true;
-      if (isEmpty && (rev <= 0 || missingRecommend)) {
+          !hasExplicitClear;
+      if (isEmpty && (rev <= 0 || unconfirmedEmptyRecommend)) {
         _clearedAt.remove(name);
         _errors.remove(name);
         if (reportScheduler) {
@@ -1436,6 +1490,14 @@ class CloudSyncController extends CloudSyncScreenModel {
       );
     }
     if (toSeal.isEmpty || _sessionEpoch != expectedEpoch) {
+      return;
+    }
+
+    await _ensureWrappedKeyForUpload(
+      client: client,
+      expectedEpoch: expectedEpoch,
+    );
+    if (_sessionEpoch != expectedEpoch) {
       return;
     }
 
@@ -1686,6 +1748,13 @@ class CloudSyncController extends CloudSyncScreenModel {
         if (merged.viewLogCleanChanged) {
           viewLogCleanNotice = cloudSyncViewLogCleanNotice;
         }
+        await _ensureWrappedKeyForUpload(
+          client: client,
+          expectedEpoch: expectedEpoch,
+        );
+        if (_sessionEpoch != expectedEpoch) {
+          return null;
+        }
         final nextPrepared = await _cryptoWorker.sealDocument(
           bucket: name,
           document: currentDocument,
@@ -1782,12 +1851,23 @@ class CloudSyncController extends CloudSyncScreenModel {
       }
       final localRev = _revs[name] ?? 0;
       // A saved revision alone is not proof the local preferences survived.
-      // Never reinterpret an explicitly empty property as missing.
+      // Treat both a missing key and a bare empty string without an explicit
+      // clear marker as recoverable, while respecting explicit clears.
+      final localDoc = documents[name];
+      final hasExplicitRecommendClear =
+          localDoc != null &&
+          localDoc['cleared'] == true &&
+          localDoc['clearedAt'] is int &&
+          (localDoc['clearedAt'] as int) > 0;
+      final rawRecommend = snapshot.properties[cloudSyncRecommendKey];
+      final localRecommendMissingOrBareEmpty =
+          rawRecommend == null || rawRecommend.trim().isEmpty;
       final recoverMissing =
           name == 'recommend' &&
           remoteBucket.rev == localRev &&
-          !snapshot.properties.containsKey(cloudSyncRecommendKey) &&
-          cloudSyncBucketIsEmpty(name, documents[name]);
+          localRecommendMissingOrBareEmpty &&
+          !hasExplicitRecommendClear &&
+          cloudSyncBucketIsEmpty(name, localDoc);
       if (remoteBucket.rev > localRev || recoverMissing) {
         openBucketSet.add(name);
       }
@@ -2091,6 +2171,11 @@ class CloudSyncController extends CloudSyncScreenModel {
       if (_sessionEpoch != expectedEpoch) {
         return;
       }
+    } else {
+      await secrets.delete(_secretKey(cloudSyncWrappedKeyName));
+      if (_sessionEpoch != expectedEpoch) {
+        return;
+      }
     }
     _dataKey = dataKey;
     _wrappedKey = wrappedKey;
@@ -2177,6 +2262,31 @@ class CloudSyncController extends CloudSyncScreenModel {
       return run(client);
     }
     return _withClient(run);
+  }
+
+  Future<void> _ensureWrappedKeyForUpload({
+    required CloudSyncClient client,
+    required int expectedEpoch,
+    Map<String, CloudSyncRemoteBucket>? prefetchedRemoteBuckets,
+  }) async {
+    if (_sessionEpoch != expectedEpoch || _wrappedKey.isNotEmpty) {
+      return;
+    }
+    final cloudWrapped = prefetchedRemoteBuckets != null
+        ? await _peekWrappedKeyFromBuckets(prefetchedRemoteBuckets)
+        : await _wrappedKeyFromCloud(client: client);
+    if (_sessionEpoch != expectedEpoch) {
+      return;
+    }
+    if (cloudWrapped.isNotEmpty) {
+      _wrappedKey = cloudWrapped;
+      await secrets.write(
+        _secretKey(cloudSyncWrappedKeyName),
+        base64Encode(cloudWrapped),
+      );
+      return;
+    }
+    throw const CloudSyncCryptoException(_missingLocalWrappedKeyUploadMessage);
   }
 
   void _adoptWrappedKey(Uint8List wrappedKey, {int? expectedEpoch}) {
