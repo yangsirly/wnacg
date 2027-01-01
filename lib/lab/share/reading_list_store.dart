@@ -1,6 +1,7 @@
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart'
+    show ValueListenable, ValueNotifier, visibleForTesting;
 import 'package:wnacg/basic/serial_async_queue.dart';
 
 import '../../backend/storage.dart' as backend;
@@ -85,7 +86,19 @@ class ReadingListStore {
   int _savedIdsEntriesGen = -1;
   int _savedIdsMetaGen = -1;
 
+  final ValueNotifier<int> _revision = ValueNotifier<int>(0);
   int _decodeCallCount = 0;
+
+  /// Monotonically increasing revision counter that notifies listeners after
+  /// any successful mutation to saved reading lists.
+  ValueListenable<int> get revisionListenable => _revision;
+
+  /// Current mutation revision number.
+  int get revision => _revision.value;
+
+  void _bumpRevision() {
+    _revision.value++;
+  }
 
   /// Number of `decodeReadingList()` invocations performed by this store
   /// instance during primary payload reads.
@@ -322,7 +335,6 @@ class ReadingListStore {
         for (final item in mergedItems) item.toSharedWork(),
       ];
       final encodedResult = encodeReadingListWithNormalizedWorks(sharedWorks);
-      final encodedWorks = encodedResult.encoded;
       final normalizedWorks = encodedResult.works;
       if (normalizedWorks.isEmpty) {
         throw const FormatException('阅读列表不能为空');
@@ -331,68 +343,34 @@ class ReadingListStore {
       if (existingList == null && storedLists.length >= maxSavedLists) {
         throw const FormatException('保存的阅读列表数量已达上限');
       }
-      var totalWorks = 0;
-      for (var i = 0; i < storedLists.length; i++) {
-        if (i == existingIndex) {
-          continue;
-        }
-        totalWorks += storedLists[i].works.length;
-      }
-      if (totalWorks + normalizedWorks.length > maxTotalWorks) {
-        throw const FormatException('保存的阅读列表内容已达上限');
-      }
-
-      final updatedList = _StoredList(
-        id: existingList?.id ?? _newId(storedLists),
-        name: resolvedName,
-        encodedWorks: encodedWorks,
-        works: List<SharedWork>.unmodifiable(normalizedWorks),
+      _assertTotalWorksCap(
+        storedLists,
+        normalizedWorks.length,
+        excludeIndex: existingIndex,
       );
-      final nextLists = List<_StoredList>.of(storedLists);
-      if (existingIndex >= 0) {
-        nextLists[existingIndex] = updatedList;
-      } else {
-        nextLists.add(updatedList);
-      }
-
-      await _writeEntries(nextLists);
 
       final batchMeta = ReadingListBatchMeta(
         savedAtMs: nowMs,
         sourceKind: sourceKind,
         batchLabel: cleanBatchLabel,
       );
-      var metaPersisted = true;
-      String? metaError = metaState.warning;
-      if (!metaState.corrupted) {
-        try {
-          final nextMeta = metaState.data.withList(
-            updatedList.id,
-            mergedItems,
-            batchMeta: batchMeta,
-          );
-          await _writeMeta(nextMeta);
-        } catch (error) {
-          metaPersisted = false;
-          metaError = error is FormatException ? error.message : '元数据保存失败';
-        }
-      } else {
-        metaPersisted = false;
-      }
-
-      final publicList = SavedReadingList(
-        id: updatedList.id,
-        name: updatedList.name,
-        works: updatedList.works,
+      final persisted = await _persistListUpdate(
+        entries: storedLists,
+        listIndex: existingIndex,
+        id: existingList?.id ?? _newId(storedLists),
+        name: resolvedName,
         items: mergedItems,
+        metaState: metaState,
         batchMeta: batchMeta,
+        encodedResult: encodedResult,
+        catchMetaErrors: true,
       );
       return ReadingListSaveResult<SavedReadingList>(
-        list: publicList,
+        list: persisted.list,
         addedCount: addedCount,
         duplicateCount: duplicateCount,
-        metaPersisted: metaPersisted,
-        metaError: metaError,
+        metaPersisted: persisted.metaPersisted,
+        metaError: persisted.metaError,
       );
     });
   }
@@ -433,6 +411,7 @@ class ReadingListStore {
         final updated = existing.withName(resolvedName);
         final next = List<_StoredList>.of(entries)..[existingIndex] = updated;
         await _writeEntries(next);
+        _bumpRevision();
         return updated.toPublic();
       }
 
@@ -442,13 +421,7 @@ class ReadingListStore {
       if (entries.length >= maxSavedLists) {
         throw const FormatException('保存的阅读列表数量已达上限');
       }
-      var totalWorks = 0;
-      for (final entry in entries) {
-        totalWorks += entry.works.length;
-      }
-      if (totalWorks + normalizedWorks.length > maxTotalWorks) {
-        throw const FormatException('保存的阅读列表内容已达上限');
-      }
+      _assertTotalWorksCap(entries, normalizedWorks.length);
       final added = _StoredList(
         id: _newId(entries),
         name: resolvedName,
@@ -456,6 +429,7 @@ class ReadingListStore {
         works: List<SharedWork>.unmodifiable(normalizedWorks),
       );
       await _writeEntries(<_StoredList>[...entries, added]);
+      _bumpRevision();
       return added.toPublic();
     });
   }
@@ -470,9 +444,13 @@ class ReadingListStore {
       }
       final next = List<_StoredList>.of(entries)..removeAt(index);
       await _writeEntries(next);
-      final metaState = await _readMetaSafe();
-      if (!metaState.corrupted && metaState.data.hasList(id)) {
-        await _writeMeta(metaState.data.withoutList(id));
+      try {
+        final metaState = await _readMetaSafe();
+        if (!metaState.corrupted && metaState.data.hasList(id)) {
+          await _writeMeta(metaState.data.withoutList(id));
+        }
+      } finally {
+        _bumpRevision();
       }
     });
   }
@@ -500,41 +478,17 @@ class ReadingListStore {
       }
       final nextItems = List<ReadingListWorkEntry>.of(hydrated.items);
       final removed = nextItems.removeAt(itemIndex);
-      final encodedResult = encodeReadingListWithNormalizedWorks(
-        nextItems.map((item) => item.toSharedWork()),
-      );
-      final encodedWorks = encodedResult.encoded;
-      final normalizedWorks = encodedResult.works;
-      final updatedStored = _StoredList(
+      final persisted = await _persistListUpdate(
+        entries: entries,
+        listIndex: listIndex,
         id: hydrated.id,
         name: hydrated.name,
-        encodedWorks: encodedWorks,
-        works: List<SharedWork>.unmodifiable(normalizedWorks),
+        items: nextItems,
+        metaState: metaState,
+        batchMeta: hydrated.batchMeta,
       );
-      final nextLists = List<_StoredList>.of(entries)
-        ..[listIndex] = updatedStored;
-      await _writeEntries(nextLists);
 
-      if (!metaState.corrupted) {
-        final nextMeta = metaState.data.withList(
-          hydrated.id,
-          nextItems,
-          batchMeta: hydrated.batchMeta,
-        );
-        await _writeMeta(nextMeta);
-      }
-
-      return (
-        list: SavedReadingList(
-          id: updatedStored.id,
-          name: updatedStored.name,
-          works: updatedStored.works,
-          items: nextItems,
-          batchMeta: hydrated.batchMeta,
-        ),
-        removed: removed,
-        index: itemIndex,
-      );
+      return (list: persisted.list, removed: removed, index: itemIndex);
     });
   }
 
@@ -565,37 +519,17 @@ class ReadingListStore {
         final insertAt = (index ?? nextItems.length).clamp(0, nextItems.length);
         nextItems.insert(insertAt, entry);
       }
-      final encodedResult = encodeReadingListWithNormalizedWorks(
-        nextItems.map((item) => item.toSharedWork()),
-      );
-      final encodedWorks = encodedResult.encoded;
-      final normalizedWorks = encodedResult.works;
-      final updatedStored = _StoredList(
+      final persisted = await _persistListUpdate(
+        entries: entries,
+        listIndex: listIndex,
         id: hydrated.id,
         name: hydrated.name,
-        encodedWorks: encodedWorks,
-        works: List<SharedWork>.unmodifiable(normalizedWorks),
-      );
-      final nextLists = List<_StoredList>.of(entries)
-        ..[listIndex] = updatedStored;
-      await _writeEntries(nextLists);
-
-      if (!metaState.corrupted) {
-        final nextMeta = metaState.data.withList(
-          hydrated.id,
-          nextItems,
-          batchMeta: hydrated.batchMeta,
-        );
-        await _writeMeta(nextMeta);
-      }
-
-      return SavedReadingList(
-        id: updatedStored.id,
-        name: updatedStored.name,
-        works: updatedStored.works,
         items: nextItems,
+        metaState: metaState,
         batchMeta: hydrated.batchMeta,
       );
+
+      return persisted.list;
     });
   }
 
@@ -616,6 +550,7 @@ class ReadingListStore {
         works: const <SharedWork>[],
       );
       await _writeEntries(<_StoredList>[...entries, added]);
+      _bumpRevision();
       return added.toPublic();
     });
   }
@@ -638,6 +573,7 @@ class ReadingListStore {
       final updated = existing.withName(resolvedName);
       final next = List<_StoredList>.of(entries)..[index] = updated;
       await _writeEntries(next);
+      _bumpRevision();
       return _hydrateEntry(updated, metaState.data);
     });
   }
@@ -650,22 +586,14 @@ class ReadingListStore {
     return _queue.run(() async {
       final entries = await _readEntries();
       final metaState = await _readMetaSafe();
-      if (snapshot.length != entries.length) {
-        throw const FormatException('列表顺序无效');
-      }
-      final byId = <String, _StoredList>{
-        for (final entry in entries) entry.id: entry,
-      };
-      final seen = <String>{};
-      final reordered = <_StoredList>[];
-      for (final id in snapshot) {
-        final match = byId[id];
-        if (match == null || !seen.add(id)) {
-          throw const FormatException('列表顺序无效');
-        }
-        reordered.add(match);
-      }
+      final reordered = _reorderByKeys(
+        entries,
+        snapshot,
+        (entry) => entry.id,
+        '列表顺序无效',
+      );
       await _writeEntries(reordered);
+      _bumpRevision();
       return List<SavedReadingList>.unmodifiable(
         reordered.map((entry) => _hydrateEntry(entry, metaState.data)),
       );
@@ -689,52 +617,23 @@ class ReadingListStore {
       }
       final metaState = await _readMetaSafe();
       final hydrated = _hydrateEntry(entries[listIndex], metaState.data);
-      if (snapshot.length != hydrated.items.length) {
-        throw const FormatException('作品顺序无效');
-      }
-      final byKey = <String, ReadingListWorkEntry>{
-        for (final item in hydrated.items) item.compositeKey: item,
-      };
-      final seen = <String>{};
-      final reorderedItems = <ReadingListWorkEntry>[];
-      for (final key in snapshot) {
-        final match = byKey[key];
-        if (match == null || !seen.add(key)) {
-          throw const FormatException('作品顺序无效');
-        }
-        reorderedItems.add(match);
-      }
-      final encodedResult = encodeReadingListWithNormalizedWorks(
-        reorderedItems.map((item) => item.toSharedWork()),
+      final reorderedItems = _reorderByKeys(
+        hydrated.items,
+        snapshot,
+        (item) => item.compositeKey,
+        '作品顺序无效',
       );
-      final encodedWorks = encodedResult.encoded;
-      final normalizedWorks = encodedResult.works;
-      final updatedStored = _StoredList(
+      final persisted = await _persistListUpdate(
+        entries: entries,
+        listIndex: listIndex,
         id: hydrated.id,
         name: hydrated.name,
-        encodedWorks: encodedWorks,
-        works: List<SharedWork>.unmodifiable(normalizedWorks),
-      );
-      final nextLists = List<_StoredList>.of(entries)
-        ..[listIndex] = updatedStored;
-      await _writeEntries(nextLists);
-
-      if (!metaState.corrupted) {
-        final nextMeta = metaState.data.withList(
-          hydrated.id,
-          reorderedItems,
-          batchMeta: hydrated.batchMeta,
-        );
-        await _writeMeta(nextMeta);
-      }
-
-      return SavedReadingList(
-        id: updatedStored.id,
-        name: updatedStored.name,
-        works: updatedStored.works,
         items: reorderedItems,
+        metaState: metaState,
         batchMeta: hydrated.batchMeta,
       );
+
+      return persisted.list;
     });
   }
 
@@ -790,66 +689,139 @@ class ReadingListStore {
         if (nextItems.length >= maxSharedWorks) {
           throw const FormatException('阅读列表内容过多');
         }
-        var totalWorks = 0;
-        for (final stored in entries) {
-          totalWorks += stored.works.length;
-        }
-        if (totalWorks + 1 > maxTotalWorks) {
-          throw const FormatException('保存的阅读列表内容已达上限');
-        }
+        _assertTotalWorksCap(entries, 1);
         nextItems.add(normalizedEntry);
         addedCount = 1;
         duplicateCount = 0;
       }
 
-      final encodedResult = encodeReadingListWithNormalizedWorks(
-        nextItems.map((item) => item.toSharedWork()),
-      );
-      final encodedWorks = encodedResult.encoded;
-      final normalizedWorks = encodedResult.works;
-      final updatedStored = _StoredList(
+      final persisted = await _persistListUpdate(
+        entries: entries,
+        listIndex: listIndex,
         id: hydrated.id,
         name: hydrated.name,
-        encodedWorks: encodedWorks,
-        works: List<SharedWork>.unmodifiable(normalizedWorks),
+        items: nextItems,
+        metaState: metaState,
+        batchMeta: hydrated.batchMeta,
+        catchMetaErrors: true,
       );
-      final nextLists = List<_StoredList>.of(entries)
-        ..[listIndex] = updatedStored;
-      await _writeEntries(nextLists);
+      return ReadingListSaveResult<SavedReadingList>(
+        list: persisted.list,
+        addedCount: addedCount,
+        duplicateCount: duplicateCount,
+        metaPersisted: persisted.metaPersisted,
+        metaError: persisted.metaError,
+      );
+    });
+  }
 
-      var metaPersisted = true;
-      String? metaError = metaState.warning;
+  Future<({SavedReadingList list, bool metaPersisted, String? metaError})>
+  _persistListUpdate({
+    required List<_StoredList> entries,
+    required int listIndex,
+    required String id,
+    required String name,
+    required List<ReadingListWorkEntry> items,
+    required _MetaState metaState,
+    ReadingListBatchMeta? batchMeta,
+    EncodedReadingList? encodedResult,
+    bool catchMetaErrors = false,
+  }) async {
+    final encoded =
+        encodedResult ??
+        encodeReadingListWithNormalizedWorks(
+          items.map((item) => item.toSharedWork()),
+        );
+    final updatedStored = _StoredList(
+      id: id,
+      name: name,
+      encodedWorks: encoded.encoded,
+      works: List<SharedWork>.unmodifiable(encoded.works),
+    );
+    final nextLists = List<_StoredList>.of(entries);
+    if (listIndex >= 0) {
+      nextLists[listIndex] = updatedStored;
+    } else {
+      nextLists.add(updatedStored);
+    }
+    await _writeEntries(nextLists);
+
+    var metaPersisted = true;
+    String? metaError = metaState.warning;
+    try {
       if (!metaState.corrupted) {
-        try {
-          final nextMeta = metaState.data.withList(
-            hydrated.id,
-            nextItems,
-            batchMeta: hydrated.batchMeta,
-          );
+        final nextMeta = metaState.data.withList(
+          updatedStored.id,
+          items,
+          batchMeta: batchMeta,
+        );
+        if (catchMetaErrors) {
+          try {
+            await _writeMeta(nextMeta);
+          } catch (error) {
+            metaPersisted = false;
+            metaError = error is FormatException ? error.message : '元数据保存失败';
+          }
+        } else {
           await _writeMeta(nextMeta);
-        } catch (error) {
-          metaPersisted = false;
-          metaError = error is FormatException ? error.message : '元数据保存失败';
         }
       } else {
         metaPersisted = false;
       }
+    } finally {
+      _bumpRevision();
+    }
 
-      final publicList = SavedReadingList(
+    return (
+      list: SavedReadingList(
         id: updatedStored.id,
         name: updatedStored.name,
         works: updatedStored.works,
-        items: nextItems,
-        batchMeta: hydrated.batchMeta,
-      );
-      return ReadingListSaveResult<SavedReadingList>(
-        list: publicList,
-        addedCount: addedCount,
-        duplicateCount: duplicateCount,
-        metaPersisted: metaPersisted,
-        metaError: metaError,
-      );
-    });
+        items: items,
+        batchMeta: batchMeta,
+      ),
+      metaPersisted: metaPersisted,
+      metaError: metaError,
+    );
+  }
+
+  static List<T> _reorderByKeys<T>(
+    List<T> items,
+    List<String> orderedKeys,
+    String Function(T item) keyOf,
+    String errorMessage,
+  ) {
+    if (orderedKeys.length != items.length) {
+      throw FormatException(errorMessage);
+    }
+    final byKey = <String, T>{for (final item in items) keyOf(item): item};
+    final seen = <String>{};
+    final reordered = <T>[];
+    for (final key in orderedKeys) {
+      final match = byKey[key];
+      if (match == null || !seen.add(key)) {
+        throw FormatException(errorMessage);
+      }
+      reordered.add(match);
+    }
+    return reordered;
+  }
+
+  static void _assertTotalWorksCap(
+    List<_StoredList> entries,
+    int additionalWorks, {
+    int excludeIndex = -1,
+  }) {
+    var totalWorks = 0;
+    for (var i = 0; i < entries.length; i++) {
+      if (i == excludeIndex) {
+        continue;
+      }
+      totalWorks += entries[i].works.length;
+    }
+    if (totalWorks + additionalWorks > maxTotalWorks) {
+      throw const FormatException('保存的阅读列表内容已达上限');
+    }
   }
 
   Future<List<_StoredList>> _readEntries() async {

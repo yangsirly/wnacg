@@ -192,160 +192,143 @@ class _LocalBackupScreenState extends State<LocalBackupScreen> {
     }
   }
 
+  Future<T?> _runBusyAction<T>({
+    required String pendingStatus,
+    required String failureMessage,
+    bool clearPreview = false,
+    required Future<T?> Function() action,
+  }) async {
+    if (!_canAct) return null;
+    setState(() {
+      _busy = true;
+      _inFlightWork = true;
+      if (clearPreview) {
+        // A cancelled/failed new selection must not leave a stale restore token.
+        _preview = null;
+      }
+      _setStatus(pendingStatus);
+    });
+    try {
+      return await action();
+    } catch (_) {
+      _showFailure(failureMessage);
+      return null;
+    } finally {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _inFlightWork = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _loadAndShowPreview({
+    required String pendingStatus,
+    required String readyStatus,
+    required String failureMessage,
+    required Future<Uint8List?> Function() loadBytes,
+  }) async {
+    final readyPreview = await _runBusyAction<LocalBackupPreview>(
+      pendingStatus: pendingStatus,
+      failureMessage: failureMessage,
+      clearPreview: true,
+      action: () async {
+        final bytes = await loadBytes();
+        if (!mounted || bytes == null) return null;
+        final preview = await widget.engine.previewBackup(bytes);
+        if (!mounted) return null;
+        setState(() {
+          _preview = preview;
+          _restoreCategories
+            ..clear()
+            ..addAll(LocalBackupCategory.values);
+          _setStatus(readyStatus, tone: _BackupStatusTone.success);
+        });
+        return preview;
+      },
+    );
+    if (mounted && readyPreview != null) {
+      await _showPreviewSheet(readyPreview);
+    }
+  }
+
   Future<void> _exportBackup() async {
     if (!_canAct || _exportCategories.isEmpty) return;
-    setState(() {
-      _busy = true;
-      _inFlightWork = true;
-      _setStatus('正在准备备份…');
-    });
-    try {
-      final selected = Set<LocalBackupCategory>.of(_exportCategories);
-      final bytes = await widget.engine.exportBackup(categories: selected);
-      if (!mounted) return;
-      if (bytes.isEmpty || bytes.length > LocalBackupEngine.maxBackupBytes) {
-        throw const FormatException('备份大小无效');
-      }
-      final fileName = formatLocalBackupFilename(
-        (widget.now ?? DateTime.now)(),
-      );
-      await _saveBytesWithPicker(
-        bytes: bytes,
-        fileName: fileName,
-        dialogTitle: '保存本地备份（未加密）',
-        successMessage: '备份已保存。文件未加密，请妥善保管。',
-      );
-    } catch (_) {
-      _showFailure('保存失败，请确认文件大小及所选本地位置是否可用。');
-    } finally {
-      if (mounted) {
-        setState(() {
-          _busy = false;
-          _inFlightWork = false;
-        });
-      }
-    }
+    await _runBusyAction<void>(
+      pendingStatus: '正在准备备份…',
+      failureMessage: '保存失败，请确认文件大小及所选本地位置是否可用。',
+      action: () async {
+        final selected = Set<LocalBackupCategory>.of(_exportCategories);
+        final bytes = await widget.engine.exportBackup(categories: selected);
+        if (!mounted) return;
+        if (bytes.isEmpty || bytes.length > LocalBackupEngine.maxBackupBytes) {
+          throw const FormatException('备份大小无效');
+        }
+        final fileName = formatLocalBackupFilename(
+          (widget.now ?? DateTime.now)(),
+        );
+        await _saveBytesWithPicker(
+          bytes: bytes,
+          fileName: fileName,
+          dialogTitle: '保存本地备份（未加密）',
+          successMessage: '备份已保存。文件未加密，请妥善保管。',
+        );
+      },
+    );
   }
 
-  Future<void> _chooseBackup() async {
-    if (!_canAct) return;
-    setState(() {
-      _busy = true;
-      _inFlightWork = true;
-      // A cancelled/failed new selection must not leave a stale restore token.
-      _preview = null;
-      _setStatus('正在选择并检查备份…');
-    });
-    LocalBackupPreview? readyPreview;
-    try {
-      final result = await FilePicker.platform.pickFiles(
-        dialogTitle: '选择本地 JSON 备份（不超过 8 MiB）',
-        type: FileType.custom,
-        allowedExtensions: const <String>['json'],
-        allowMultiple: false,
-        withData: false,
-        withReadStream: true,
-      );
-      if (!mounted) return;
-      if (result == null || result.files.isEmpty) {
-        setState(() => _setStatus('已取消选择；未修改本地数据。'));
-        return;
-      }
-      if (result.files.length != 1) {
-        throw const FormatException('只能选择一个备份');
-      }
-      final bytes = await _readBoundedBackup(result.files.single);
-      if (!mounted) return;
-      final preview = await widget.engine.previewBackup(bytes);
-      if (mounted) {
-        readyPreview = preview;
-        setState(() {
-          _preview = preview;
-          _restoreCategories
-            ..clear()
-            ..addAll(LocalBackupCategory.values);
-          _setStatus('备份预览已就绪；尚未修改本地数据。', tone: _BackupStatusTone.success);
-        });
-      }
-    } catch (_) {
-      _showFailure('无法读取备份。请选择有效且不超过 8 MiB 的本地 JSON 备份；未执行恢复。');
-    } finally {
-      if (mounted) {
-        setState(() {
-          _busy = false;
-          _inFlightWork = false;
-        });
-      }
-    }
-    if (mounted && readyPreview != null) {
-      await _showPreviewSheet(readyPreview);
-    }
+  Future<void> _chooseBackup() {
+    return _loadAndShowPreview(
+      pendingStatus: '正在选择并检查备份…',
+      readyStatus: '备份预览已就绪；尚未修改本地数据。',
+      failureMessage: '无法读取备份。请选择有效且不超过 8 MiB 的本地 JSON 备份；未执行恢复。',
+      loadBytes: () async {
+        final result = await FilePicker.platform.pickFiles(
+          dialogTitle: '选择本地 JSON 备份（不超过 8 MiB）',
+          type: FileType.custom,
+          allowedExtensions: const <String>['json'],
+          allowMultiple: false,
+          withData: false,
+          withReadStream: true,
+        );
+        if (!mounted) return null;
+        if (result == null || result.files.isEmpty) {
+          setState(() => _setStatus('已取消选择；未修改本地数据。'));
+          return null;
+        }
+        if (result.files.length != 1) {
+          throw const FormatException('只能选择一个备份');
+        }
+        return _readBoundedBackup(result.files.single);
+      },
+    );
   }
 
-  Future<void> _previewAutoSnapshot(AutoBackupSnapshotInfo snapshot) async {
-    if (!_canAct) return;
-    setState(() {
-      _busy = true;
-      _inFlightWork = true;
-      _preview = null;
-      _setStatus('正在读取自动备份快照…');
-    });
-    LocalBackupPreview? readyPreview;
-    try {
-      final bytes = await readAutoBackupSnapshotBytes(snapshot);
-      if (!mounted) return;
-      final preview = await widget.engine.previewBackup(bytes);
-      if (mounted) {
-        readyPreview = preview;
-        setState(() {
-          _preview = preview;
-          _restoreCategories
-            ..clear()
-            ..addAll(LocalBackupCategory.values);
-          _setStatus('自动备份预览已就绪；尚未修改本地数据。', tone: _BackupStatusTone.success);
-        });
-      }
-    } catch (_) {
-      _showFailure('无法读取该自动备份快照；未执行恢复。');
-    } finally {
-      if (mounted) {
-        setState(() {
-          _busy = false;
-          _inFlightWork = false;
-        });
-      }
-    }
-    if (mounted && readyPreview != null) {
-      await _showPreviewSheet(readyPreview);
-    }
+  Future<void> _previewAutoSnapshot(AutoBackupSnapshotInfo snapshot) {
+    return _loadAndShowPreview(
+      pendingStatus: '正在读取自动备份快照…',
+      readyStatus: '自动备份预览已就绪；尚未修改本地数据。',
+      failureMessage: '无法读取该自动备份快照；未执行恢复。',
+      loadBytes: () => readAutoBackupSnapshotBytes(snapshot),
+    );
   }
 
-  Future<void> _exportAutoSnapshot(AutoBackupSnapshotInfo snapshot) async {
-    if (!_canAct) return;
-    setState(() {
-      _busy = true;
-      _inFlightWork = true;
-      _setStatus('正在准备导出自动备份副本…');
-    });
-    try {
-      final bytes = await readAutoBackupSnapshotBytes(snapshot);
-      if (!mounted) return;
-      await _saveBytesWithPicker(
-        bytes: bytes,
-        fileName: snapshot.fileName,
-        dialogTitle: '导出自动备份副本（未加密）',
-        successMessage: '自动备份副本已导出。文件未加密，请妥善保管。',
-      );
-    } catch (_) {
-      _showFailure('导出副本失败，请确认文件及所选本地位置是否可用。');
-    } finally {
-      if (mounted) {
-        setState(() {
-          _busy = false;
-          _inFlightWork = false;
-        });
-      }
-    }
+  Future<void> _exportAutoSnapshot(AutoBackupSnapshotInfo snapshot) {
+    return _runBusyAction<void>(
+      pendingStatus: '正在准备导出自动备份副本…',
+      failureMessage: '导出副本失败，请确认文件及所选本地位置是否可用。',
+      action: () async {
+        final bytes = await readAutoBackupSnapshotBytes(snapshot);
+        if (!mounted) return;
+        await _saveBytesWithPicker(
+          bytes: bytes,
+          fileName: snapshot.fileName,
+          dialogTitle: '导出自动备份副本（未加密）',
+          successMessage: '自动备份副本已导出。文件未加密，请妥善保管。',
+        );
+      },
+    );
   }
 
   Future<void> _chooseAutoInterval() async {
@@ -550,7 +533,11 @@ class _LocalBackupScreenState extends State<LocalBackupScreen> {
                                 value: _restoreCategories.contains(category),
                                 onChanged: _canAct
                                     ? (value) {
-                                        _toggleRestoreCategory(category, value);
+                                        _toggleCategory(
+                                          _restoreCategories,
+                                          category,
+                                          value,
+                                        );
                                         sheetSetState(() {});
                                       }
                                     : null,
@@ -695,24 +682,17 @@ class _LocalBackupScreenState extends State<LocalBackupScreen> {
     }
   }
 
-  void _toggleExportCategory(LocalBackupCategory category, bool? checked) {
+  void _toggleCategory(
+    Set<LocalBackupCategory> target,
+    LocalBackupCategory category,
+    bool? checked,
+  ) {
     if (!_canAct) return;
     setState(() {
       if (checked == true) {
-        _exportCategories.add(category);
+        target.add(category);
       } else {
-        _exportCategories.remove(category);
-      }
-    });
-  }
-
-  void _toggleRestoreCategory(LocalBackupCategory category, bool? checked) {
-    if (!_canAct) return;
-    setState(() {
-      if (checked == true) {
-        _restoreCategories.add(category);
-      } else {
-        _restoreCategories.remove(category);
+        target.remove(category);
       }
     });
   }
@@ -879,8 +859,11 @@ class _LocalBackupScreenState extends State<LocalBackupScreen> {
                                 title: Text(_categoryTitle(category)),
                                 value: _exportCategories.contains(category),
                                 onChanged: _canAct
-                                    ? (value) =>
-                                          _toggleExportCategory(category, value)
+                                    ? (value) => _toggleCategory(
+                                        _exportCategories,
+                                        category,
+                                        value,
+                                      )
                                     : null,
                               ),
                           ],

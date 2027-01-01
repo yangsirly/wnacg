@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:wnacg/configs/app_update_state.dart';
 import 'package:wnacg/lab/recommend/discovery_screen.dart';
 import 'package:wnacg/lab/recommend/recommend_controller.dart'
     show labTagRecommendController;
@@ -8,6 +9,7 @@ import 'package:wnacg/screens/settings_screen.dart';
 const Key mainTabDiscoveryActionKey = Key('MAIN_TAB_DISCOVERY_ACTION');
 const Key mainTabSearchActionKey = Key('MAIN_TAB_SEARCH_ACTION');
 const Key mainTabSettingsActionKey = Key('MAIN_TAB_SETTINGS_ACTION');
+const Key mainTabSettingsUpdateBadgeKey = Key('MAIN_TAB_SETTINGS_UPDATE_BADGE');
 const Key mainTabOverflowActionKey = Key('MAIN_TAB_OVERFLOW_ACTION');
 
 /// A display-only menu description. Screen owners supply their existing actions.
@@ -129,11 +131,37 @@ AppBar buildMainTabAppBar({
           icon: const Icon(Icons.search),
         ),
       if (showSettings)
-        IconButton(
-          key: settingsKey,
-          tooltip: '设置',
-          onPressed: () => openSettingsScreen(context),
-          icon: const Icon(Icons.settings),
+        ValueListenableBuilder<AppUpdateState>(
+          valueListenable: appUpdateState,
+          builder: (BuildContext buttonContext, AppUpdateState updateState, _) {
+            final hasUpdate = updateState.hasUnignoredUpdate;
+            return IconButton(
+              key: settingsKey,
+              tooltip: hasUpdate ? '设置（有新版本可用）' : '设置',
+              onPressed: () => openSettingsScreen(buttonContext),
+              icon: hasUpdate
+                  ? Stack(
+                      clipBehavior: Clip.none,
+                      children: <Widget>[
+                        const Icon(Icons.settings),
+                        Positioned(
+                          right: -2,
+                          top: -2,
+                          child: Container(
+                            key: mainTabSettingsUpdateBadgeKey,
+                            width: 8,
+                            height: 8,
+                            decoration: BoxDecoration(
+                              color: Theme.of(buttonContext).colorScheme.error,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                        ),
+                      ],
+                    )
+                  : const Icon(Icons.settings),
+            );
+          },
         ),
       if (overflowEntries.isNotEmpty)
         PopupMenuButton<MainTabOverflowEntry>(

@@ -920,27 +920,38 @@ void main() {
         // Ad-hoc search does NOT mutate _excludedTags automatically.
         expect(find.byKey(searchExclusionChipBarKey), findsNothing);
 
-        // User opens the exclusion bar and taps import preferences chip.
+        // User opens the exclusion bar: redundant import-preferences chip is
+        // removed, empty template strip is hidden, and 模板与偏好 menu shows
+        // passive global preference count + adjust shortcut.
         await tester.tap(find.byKey(searchExclusionFilterActionKey));
         await tester.pumpAndSettle();
 
         expect(
           find.byKey(searchExclusionImportPreferencesChipKey),
-          findsOneWidget,
+          findsNothing,
         );
-        await tester.tap(find.byKey(searchExclusionImportPreferencesChipKey));
+        expect(find.byKey(searchExclusionTemplateStripKey), findsNothing);
+        expect(find.byKey(searchExclusionMenuButtonKey), findsOneWidget);
+
+        await tester.tap(find.byKey(searchExclusionMenuButtonKey));
         await tester.pumpAndSettle();
 
+        expect(find.text('已自动套用 2 条阅读偏好'), findsOneWidget);
         expect(
-          find.byKey(const ValueKey<String>('SEARCH_EXCLUSION_CHIP_重口')),
-          findsOneWidget,
-        );
-        expect(
-          find.byKey(const ValueKey<String>('SEARCH_EXCLUSION_CHIP_猎奇')),
+          find.byKey(searchExclusionAdjustPreferencesMenuItemKey),
           findsOneWidget,
         );
 
-        // Save a new search exclusion back to Reading Preferences with undo.
+        // Dismiss popup menu before updating SearchScreen widget.
+        Navigator.of(
+          tester.element(
+            find.byKey(searchExclusionAdjustPreferencesMenuItemKey),
+          ),
+        ).pop();
+        await tester.pumpAndSettle();
+
+        // Save a new search exclusion back to Reading Preferences with undo
+        // via the 模板与偏好 menu.
         await tester.pumpWidget(
           MaterialApp(
             home: SearchScreen(
@@ -950,6 +961,9 @@ void main() {
             ),
           ),
         );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(searchExclusionMenuButtonKey));
         await tester.pumpAndSettle();
 
         expect(

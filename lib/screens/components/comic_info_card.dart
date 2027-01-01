@@ -73,19 +73,9 @@ class ComicInfoCard extends StatelessWidget {
                         onLongPress: () {
                           confirmCopy(context, comic.title);
                         },
-                        child: CcText(
-                          comic.title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: titleStyle,
-                        ),
+                        child: CcText(comic.title, style: titleStyle),
                       )
-                    : CcText(
-                        comic.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: titleStyle,
-                      ),
+                    : CcText(comic.title, style: titleStyle),
                 Container(height: 4),
                 if (comic.pageCount != null && comic.pageCount! > 0)
                   Text(

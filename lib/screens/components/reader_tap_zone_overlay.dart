@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../configs/appearance.dart' show AppAppearanceTheme;
 import '../../configs/reader_direction.dart';
 import 'reader_tap_zone_engine.dart';
 
@@ -144,6 +145,9 @@ class ReaderTapZoneMiniPreview extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final isPureBlack =
+        Theme.of(context).extension<AppAppearanceTheme>()?.pureBlackDarkMode ??
+        false;
     final regions = resolveTapZoneRegions(
       preset: preset,
       invert: invert,
@@ -155,7 +159,7 @@ class ReaderTapZoneMiniPreview extends StatelessWidget {
         width: width,
         height: height,
         decoration: BoxDecoration(
-          color: const Color(0xFF141416),
+          color: isPureBlack ? Colors.black : const Color(0xFF141416),
           borderRadius: BorderRadius.circular(8),
           border: Border.all(color: Colors.white24),
         ),

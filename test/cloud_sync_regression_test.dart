@@ -873,6 +873,11 @@ void main() {
           find.byKey(const Key('cloud_sync_mismatch_recovery_input')),
           findsOneWidget,
         );
+        final mismatchToggle = tester.widget<IconButton>(
+          find.byKey(const Key('cloud_sync_mismatch_toggle_visibility')),
+        );
+        expect(mismatchToggle.tooltip, '显示口令');
+        expect((mismatchToggle.icon as Icon).icon, Icons.visibility_outlined);
         expect(find.textContaining('同步桶'), findsNothing);
 
         // Empty submit shows inline validation error.
@@ -1045,8 +1050,10 @@ void main() {
           find.byKey(const Key('cloud_sync_server_url')),
           'https://sync.example',
         );
-        // Trigger random key generation via the switch -> preflight mismatch.
-        await tester.tap(find.byKey(const Key('cloud_sync_enabled')));
+        // Trigger random key generation via the setup card shortcut -> preflight mismatch.
+        await tester.tap(
+          find.byKey(const Key('cloud_sync_random_recovery_shortcut')),
+        );
         await tester.pumpAndSettle();
 
         expect(controller.enabled, isFalse);
@@ -1127,6 +1134,10 @@ void main() {
         final server = _RegressionSyncServer();
         final clock = _RegressionClock();
         final secrets = MemoryCloudSyncSecretStore();
+        await secrets.write(
+          cloudSyncDataKeyName,
+          base64Encode(generateDataKey()),
+        );
         final local = MemoryCloudSyncLocalStore();
         final controller = makeController(
           server: server,
@@ -1141,7 +1152,9 @@ void main() {
         await tester.pumpAndSettle();
 
         // Scroll pairing section into view so it is mounted and visible.
-        await tester.drag(find.byType(ListView), const Offset(0, -300));
+        await tester.ensureVisible(
+          find.byKey(const Key('cloud_sync_pairing_section')),
+        );
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('cloud_sync_pair_code')), findsNothing);
 

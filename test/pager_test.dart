@@ -10,7 +10,7 @@ import 'package:wnacg/configs/pager_controller_mode.dart';
 import 'package:wnacg/configs/pager_view_mode.dart';
 import 'package:wnacg/screens/components/comic_pager.dart';
 import 'package:wnacg/screens/components/content_error.dart';
-import 'package:wnacg/screens/components/content_loading.dart';
+import 'package:wnacg/screens/components/skeleton_loader.dart';
 
 void main() {
   late Directory temp;
@@ -359,7 +359,7 @@ void main() {
 
       await tester.tap(find.text('下一页'));
       await tester.pump();
-      expect(find.byType(ContentLoading), findsOneWidget);
+      expect(find.byType(ComicFeedSkeleton), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();

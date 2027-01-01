@@ -15,8 +15,6 @@ class UploaderComicResult {
     this.pagePaths = const <int, String>{},
     this.hasKnownTotalPages = false,
   });
-
-  bool get hasNextPage => nextPagePath?.isNotEmpty ?? false;
 }
 
 ({String uid, String path})? parseUploaderListRoute(
@@ -201,7 +199,9 @@ UploaderComicResult parseUploaderComicListHtml(
 
   var hasNumericLinks = false;
   final seen = <String>{current, ?finalPath};
-  for (final anchor in document.querySelectorAll('.paginator a[href]')) {
+  for (final anchor in document.querySelectorAll(
+    '.paginator a[href], .block-pagination .page a[href]',
+  )) {
     final number = int.tryParse(cleanHtmlText(anchor.text));
     if (number == null || number < 1 || paths.containsKey(number)) {
       continue;
@@ -213,10 +213,16 @@ UploaderComicResult parseUploaderComicListHtml(
     }
   }
   final previous = pageNumber > 1
-      ? firstLink('.paginator .prev a[href]') ?? paths[pageNumber - 1]
+      ? firstLink(
+              '.paginator .prev a[href], .block-pagination .page .prev a[href]',
+            ) ??
+            paths[pageNumber - 1]
       : null;
   final nextLink =
-      firstLink('.paginator .next a[href]') ?? paths[pageNumber + 1];
+      firstLink(
+        '.paginator .next a[href], .block-pagination .page .next a[href]',
+      ) ??
+      paths[pageNumber + 1];
   final next =
       listing.comics.isNotEmpty &&
           nextLink != previous &&
@@ -339,6 +345,61 @@ Uploader _detailUploader(dom.Element? uploader, Uri baseUri) {
 
 /// Maximum number of thumbnail metadata entries supplied to the detail UI.
 const int defaultMaxPreviewThumbnails = 6;
+
+ComicInfoResult _mobileDetailInfo(
+  dom.Document document,
+  dom.Element header,
+  Uri baseUri,
+) {
+  final category = cleanHtmlText(
+    header.querySelector('a[href*="albums-index-cate-"]')?.text ?? '',
+  );
+  final stats = cleanHtmlText(header.querySelector('span.date')?.text ?? '');
+  final count = RegExp(r'^(\d+)\s*([Pp話话])').firstMatch(stats);
+  final favorites = RegExp(r'收藏\s*([0-9,]+)').firstMatch(stats);
+  if (category.isEmpty || count == null) {
+    throw SiteParseException(
+      'Incomplete mobile detail metadata.',
+      uri: baseUri,
+    );
+  }
+  final labels = [
+    '分類：$category',
+    if (count[2]!.toLowerCase() == 'p')
+      '頁數：${count[1]}P'
+    else
+      '章節：${count[1]} 話',
+    if (favorites != null) '收藏：${favorites[1]}',
+  ];
+  final tags = <String>{};
+  for (final group in document.querySelectorAll('#mo-tags-wrap')) {
+    for (final link in group.querySelectorAll('a.dv-tag[href]')) {
+      final name = cleanHtmlText(link.text);
+      if (name.isNotEmpty &&
+          name != '+' &&
+          !_editTagLabel.hasMatch(name) &&
+          !_isHiddenDetailElement(link, group) &&
+          _isSameOriginTagHref(link.attributes['href']!, baseUri: baseUri)) {
+        tags.add(name);
+      }
+    }
+  }
+  final desc = document.querySelector('.dv-desc-text');
+  final description = desc == null ? '' : _extractParagraphText(desc);
+  return ComicInfoResult(
+    comicInfo: ComicInfo(
+      labels: labels,
+      tags: tags.toList(),
+      description: description.trim() == '暫無簡介' ? '' : description.trim(),
+      pageCount: _extractPageCountFromLabels(labels),
+      favoriteCount: _extractFavoriteCountFromLabels(labels),
+    ),
+    uploader: _detailUploader(
+      header.querySelector('a.introName')?.parent,
+      baseUri,
+    ),
+  );
+}
 
 class ComicPreviewThumbnail {
   final int photoId;
@@ -571,6 +632,17 @@ ComicPreviewResult _detailPreviewMetadata(
     for (final url in _previewImageUrls(image, baseUri)) {
       cover ??= url;
       usedImages.add(_previewImageKey(url));
+    }
+  }
+  if (cover == null) {
+    final src = document
+        .querySelector('.Introduct_Sub #Cover img')
+        ?.attributes['src'];
+    if (src != null) {
+      cover = normalizePreviewImageUrl(
+        src.replaceFirst(RegExp(r'^////'), '//'),
+        baseUri: baseUri,
+      );
     }
   }
   final thisPageRaw = cleanHtmlText(

@@ -298,6 +298,44 @@ Future<bool> deleteSearchExclusionTemplate(String id) async {
   return true;
 }
 
+/// Restores a previously deleted [template] with its original id and tags.
+///
+/// When [index] is supplied, reinserts at that position (clamped to bounds);
+/// otherwise appends to the end. If a template with the same id already
+/// exists, returns the existing entry without duplicating it.
+Future<SearchExclusionTemplate?> restoreSearchExclusionTemplate(
+  SearchExclusionTemplate template, {
+  int? index,
+}) async {
+  final trimmedId = template.id.trim();
+  final trimmedName = template.name.trim();
+  if (trimmedId.isEmpty || trimmedName.isEmpty) {
+    return null;
+  }
+  if (!_loaded) {
+    await initSearchExclusionTemplates();
+  }
+  final existingIndex = _templates.indexWhere((item) => item.id == trimmedId);
+  if (existingIndex >= 0) {
+    return _templates[existingIndex];
+  }
+  final restored = SearchExclusionTemplate(
+    id: trimmedId,
+    name: trimmedName,
+    tags: normalizeExcludedTags(template.tags),
+    updatedAtMs: template.updatedAtMs < 0 ? 0 : template.updatedAtMs,
+  );
+  final next = List<SearchExclusionTemplate>.of(_templates);
+  if (index != null) {
+    final targetIndex = index.clamp(0, next.length);
+    next.insert(targetIndex, restored);
+  } else {
+    next.add(restored);
+  }
+  await _persistTemplates(next);
+  return restored;
+}
+
 @visibleForTesting
 void resetSearchExclusionTemplatesForTest() {
   _templates = const <SearchExclusionTemplate>[];

@@ -42,7 +42,6 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
   String? _customPassphraseError;
   String? _mismatchRecoveryError;
   bool _obscureCustomPassphrase = true;
-  bool _obscureMismatchRecovery = true;
   bool _pairingExpanded = false;
   bool _setupHelpExpanded = false;
   String? _copiedRecoveryCode;
@@ -111,10 +110,25 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
     setState(() {});
   }
 
+  bool get _isRecoveryConfirmPhase =>
+      _model.recoveryCode != null || _model.needsRecoveryConfirm;
+
+  bool get _isActiveManagementPhase =>
+      !_isRecoveryConfirmPhase && (_model.enabled || _model.hasLocalKey);
+
+  bool get _isFirstRunSetupPhase =>
+      !_isRecoveryConfirmPhase &&
+      !_model.enabled &&
+      !_model.hasLocalKey &&
+      !_model.hasDecryptError;
+
   void _expandPairingSection() {
     _pairingExpanded = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _model.loggedIn && !_pairingController.isExpanded) {
+      if (mounted &&
+          _model.loggedIn &&
+          _isActiveManagementPhase &&
+          !_pairingController.isExpanded) {
         _pairingController.expand();
       }
     });
@@ -417,29 +431,22 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
               ),
             ),
             const SizedBox(height: 12),
-            TextField(
-              key: const Key('cloud_sync_custom_passphrase_input'),
+            _MaskedPassphraseField(
+              fieldKey: const Key('cloud_sync_custom_passphrase_input'),
+              toggleKey: const Key(
+                'cloud_sync_custom_passphrase_toggle_visibility',
+              ),
               controller: _customPassphrase,
               enabled: !busy,
               obscureText: _obscureCustomPassphrase,
-              decoration: InputDecoration(
-                labelText: '自定义口令 / 恢复码',
-                hintText: '至少 8 位字符',
-                errorText: _customPassphraseError,
-                suffixIcon: IconButton(
-                  tooltip: _obscureCustomPassphrase ? '显示口令' : '隐藏口令',
-                  onPressed: () {
-                    setState(() {
-                      _obscureCustomPassphrase = !_obscureCustomPassphrase;
-                    });
-                  },
-                  icon: Icon(
-                    _obscureCustomPassphrase
-                        ? Icons.visibility_outlined
-                        : Icons.visibility_off_outlined,
-                  ),
-                ),
-              ),
+              onToggleObscure: () {
+                setState(() {
+                  _obscureCustomPassphrase = !_obscureCustomPassphrase;
+                });
+              },
+              labelText: '自定义口令 / 恢复码',
+              hintText: '至少 8 位字符',
+              errorText: _customPassphraseError,
               onChanged: (_) {
                 if (_customPassphraseError != null) {
                   setState(() {
@@ -524,42 +531,26 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
               ),
             ),
             const SizedBox(height: 8),
-            TextField(
-              key: const Key('cloud_sync_mismatch_recovery_input'),
+            _MaskedPassphraseField(
+              fieldKey: const Key('cloud_sync_mismatch_recovery_input'),
+              toggleKey: const Key('cloud_sync_mismatch_toggle_visibility'),
               controller: _mismatchRecoveryInput,
               enabled: !busy,
-              obscureText: _obscureMismatchRecovery,
               onSubmitted: busy
                   ? null
                   : (_) => unawaited(_submitMismatchRecovery()),
-              decoration: InputDecoration(
-                isDense: true,
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 10,
-                ),
-                labelText: '旧口令或恢复码',
-                hintText: '输入原口令或 WNCG-... 恢复码',
-                errorText: _mismatchRecoveryError,
-                filled: true,
-                fillColor: colorScheme.surfaceContainerLowest,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                suffixIcon: IconButton(
-                  key: const Key('cloud_sync_mismatch_toggle_visibility'),
-                  tooltip: _obscureMismatchRecovery ? '显示口令' : '隐藏口令',
-                  onPressed: () {
-                    setState(() {
-                      _obscureMismatchRecovery = !_obscureMismatchRecovery;
-                    });
-                  },
-                  icon: Icon(
-                    _obscureMismatchRecovery
-                        ? Icons.visibility_off_outlined
-                        : Icons.visibility_outlined,
-                  ),
-                ),
+              labelText: '旧口令或恢复码',
+              hintText: '输入原口令或 WNCG-... 恢复码',
+              errorText: _mismatchRecoveryError,
+              isDense: true,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 10,
+              ),
+              filled: true,
+              fillColor: colorScheme.surfaceContainerLowest,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
               ),
               onChanged: (_) {
                 if (_mismatchRecoveryError != null) {
@@ -777,6 +768,13 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                     _signedOutCard(context, busy: busy),
                   ] else ...<Widget>[
                     ListTile(
+                      leading: CircleAvatar(
+                        backgroundColor: Theme.of(
+                          context,
+                        ).colorScheme.surfaceContainerLow,
+                        foregroundColor: Theme.of(context).colorScheme.primary,
+                        child: const Icon(Icons.account_circle_outlined),
+                      ),
                       title: const Text('已登录官网'),
                       subtitle: Text(
                         _model.nicename == null || _model.nicename!.isEmpty
@@ -835,7 +833,7 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                                         ?.copyWith(
                                           color: Theme.of(
                                             context,
-                                          ).colorScheme.onSurface,
+                                          ).colorScheme.primary,
                                         ),
                                   ),
                                   const SizedBox(width: 4),
@@ -846,7 +844,7 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                                     size: 18,
                                     color: Theme.of(
                                       context,
-                                    ).colorScheme.onSurfaceVariant,
+                                    ).colorScheme.primary,
                                   ),
                                 ],
                               ),
@@ -870,145 +868,146 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
                         ],
                       ),
                     ),
-                    SwitchListTile(
-                      key: const Key('cloud_sync_enabled'),
-                      title: const Text('开启云同步'),
-                      subtitle: const Text('关闭后保留本机数据密钥，下次开启不会重新生成恢复码'),
-                      value: _model.enabled,
-                      onChanged: busy
-                          ? null
-                          : (bool value) => unawaited(_toggle(value)),
-                    ),
-                    if (!_model.enabled &&
-                        _model.recoveryCode == null &&
-                        !_model.hasDecryptError)
-                      _buildCustomPassphraseCard(context, busy: busy),
-                    if (_model.recoveryCode != null) _recoveryPanel(busy: busy),
-                    if (_model.hasDecryptError)
-                      _buildDecryptErrorRecoveryCard(context, busy: busy),
-                    if (_model.needsRecoveryConfirm &&
-                        _model.recoveryCode == null)
-                      const Padding(
-                        padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
-                        child: Text('恢复码只展示一次。如果刚才没有保存，请退出并清除本地同步凭证，然后重新开启。'),
-                      ),
-                    if (_model.viewLogCleanNotice != null)
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                        child: Text(_model.viewLogCleanNotice!),
-                      ),
-                    const Divider(),
-                    ExpansionTile(
-                      key: const Key('cloud_sync_pairing_section'),
-                      controller: _pairingController,
-                      initiallyExpanded:
-                          _pairingExpanded || _model.pairCode != null,
-                      onExpansionChanged: (bool expanded) {
-                        _pairingExpanded = expanded;
-                      },
-                      title: const Text('其他设备配对与恢复'),
-                      subtitle: const Text('生成 6 位配对码，或使用配对码/口令/恢复码接入云端数据'),
-                      childrenPadding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-                      expandedCrossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        _buildPairingExistingDeviceSection(context, busy: busy),
-                        const Divider(height: 24),
-                        _buildPairingNewDeviceSection(context, busy: busy),
-                      ],
-                    ),
-                    const Divider(),
-                    for (final bucket in _model.buckets)
-                      ListTile(
-                        key: Key('cloud_sync_bucket_${bucket.name}'),
-                        title: Text(bucket.label),
-                        subtitle: Text(
-                          bucket.syncedAtMs == null
-                              ? bucket.detail
-                              : '${bucket.detail} ${_formatSyncTime(bucket.syncedAtMs!)}',
+                    if (_isRecoveryConfirmPhase) ...<Widget>[
+                      if (hasRecoveryCode)
+                        _recoveryPanel(busy: busy)
+                      else ...<Widget>[
+                        const Padding(
+                          padding: EdgeInsets.fromLTRB(16, 8, 16, 8),
+                          child: Text('恢复码只展示一次。如果刚才没有保存，请退出并清除本地同步凭证，然后重新开启。'),
                         ),
+                        ..._buildSignOutSection(context, busy: busy),
+                      ],
+                    ] else if (_isFirstRunSetupPhase) ...<Widget>[
+                      const SizedBox(height: 8),
+                      _buildCustomPassphraseCard(context, busy: busy),
+                      const Divider(),
+                      _buildFirstRunJoinCard(context, busy: busy),
+                    ] else if (!_isActiveManagementPhase) ...<Widget>[
+                      const SizedBox(height: 8),
+                      if (_model.hasDecryptError)
+                        _buildDecryptErrorRecoveryCard(context, busy: busy),
+                    ] else ...<Widget>[
+                      SwitchListTile(
+                        key: const Key('cloud_sync_enabled'),
+                        title: const Text('开启云同步'),
+                        subtitle: const Text('关闭后保留本机数据密钥，下次开启不会重新生成恢复码'),
+                        value: _model.enabled,
+                        onChanged: busy
+                            ? null
+                            : (bool value) => unawaited(_toggle(value)),
                       ),
-                    const Divider(),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                      if (_model.hasDecryptError)
+                        _buildDecryptErrorRecoveryCard(context, busy: busy),
+                      if (_model.viewLogCleanNotice != null)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                          child: Text(_model.viewLogCleanNotice!),
+                        ),
+                      const Divider(),
+                      ExpansionTile(
+                        key: const Key('cloud_sync_pairing_section'),
+                        controller: _pairingController,
+                        initiallyExpanded:
+                            _pairingExpanded || _model.pairCode != null,
+                        onExpansionChanged: (bool expanded) {
+                          _pairingExpanded = expanded;
+                        },
+                        title: const Text('其他设备配对与恢复'),
+                        subtitle: const Text('生成 6 位配对码，或使用配对码/口令/恢复码接入云端数据'),
+                        childrenPadding: const EdgeInsets.fromLTRB(
+                          16,
+                          4,
+                          16,
+                          16,
+                        ),
+                        expandedCrossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
-                          if (readinessHint != null)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 8),
-                              child: Text(
-                                readinessHint,
-                                key: const Key('cloud_sync_readiness_hint'),
-                                style: Theme.of(context).textTheme.bodySmall
-                                    ?.copyWith(
-                                      color: Theme.of(
-                                        context,
-                                      ).colorScheme.onSurfaceVariant,
-                                    ),
-                              ),
-                            ),
-                          Row(
-                            children: <Widget>[
-                              Expanded(
-                                child: FilledButton(
-                                  key: const Key('cloud_sync_now'),
-                                  onPressed: canSync
-                                      ? () => unawaited(
-                                          _run(_model.syncNow, commitUrl: true),
-                                        )
-                                      : null,
-                                  child: const Text('立即同步'),
-                                ),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: OutlinedButton(
-                                  key: const Key('cloud_sync_restore'),
-                                  onPressed: canSync
-                                      ? () => unawaited(
-                                          _confirmRestoreFromCloud(),
-                                        )
-                                      : null,
-                                  child: const Text('从云端恢复'),
-                                ),
-                              ),
-                            ],
+                          _buildPairingExistingDeviceSection(
+                            context,
+                            busy: busy,
                           ),
-                          const SizedBox(height: 8),
-                          Text(
-                            '从云端恢复会将云端数据合并至本地记录',
-                            textAlign: TextAlign.center,
-                            style: Theme.of(context).textTheme.bodySmall
-                                ?.copyWith(
-                                  color: Theme.of(
-                                    context,
-                                  ).colorScheme.onSurfaceVariant,
-                                ),
-                          ),
+                          const Divider(height: 24),
+                          _buildPairingNewDeviceSection(context, busy: busy),
                         ],
                       ),
-                    ),
-                    const Divider(key: Key('cloud_sync_sign_out_divider')),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 4,
-                      ),
-                      child: Center(
-                        child: TextButton(
-                          key: const Key('cloud_sync_sign_out'),
-                          style: TextButton.styleFrom(
-                            foregroundColor: Theme.of(
-                              context,
-                            ).colorScheme.error,
+                      const Divider(),
+                      for (final bucket in _model.buckets)
+                        ListTile(
+                          key: Key('cloud_sync_bucket_${bucket.name}'),
+                          title: Text(bucket.label),
+                          subtitle: Text(
+                            bucket.syncedAtMs == null
+                                ? bucket.detail
+                                : '${bucket.detail} ${_formatSyncTime(bucket.syncedAtMs!)}',
                           ),
-                          onPressed: busy
-                              ? null
-                              : () => unawaited(_confirmSignOut()),
-                          child: const Text('退出并清除本地同步凭证'),
+                        ),
+                      const Divider(),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: <Widget>[
+                            if (readinessHint != null)
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 8),
+                                child: Text(
+                                  readinessHint,
+                                  key: const Key('cloud_sync_readiness_hint'),
+                                  style: Theme.of(context).textTheme.bodySmall
+                                      ?.copyWith(
+                                        color: Theme.of(
+                                          context,
+                                        ).colorScheme.onSurfaceVariant,
+                                      ),
+                                ),
+                              ),
+                            Row(
+                              children: <Widget>[
+                                Expanded(
+                                  child: FilledButton(
+                                    key: const Key('cloud_sync_now'),
+                                    onPressed: canSync
+                                        ? () => unawaited(
+                                            _run(
+                                              _model.syncNow,
+                                              commitUrl: true,
+                                            ),
+                                          )
+                                        : null,
+                                    child: const Text('立即同步'),
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: OutlinedButton(
+                                    key: const Key('cloud_sync_restore'),
+                                    onPressed: canSync
+                                        ? () => unawaited(
+                                            _confirmRestoreFromCloud(),
+                                          )
+                                        : null,
+                                    child: const Text('从云端恢复'),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              '从云端恢复会将云端数据合并至本地记录',
+                              textAlign: TextAlign.center,
+                              style: Theme.of(context).textTheme.bodySmall
+                                  ?.copyWith(
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.onSurfaceVariant,
+                                  ),
+                            ),
+                          ],
                         ),
                       ),
-                    ),
+                      ..._buildSignOutSection(context, busy: busy),
+                    ],
                   ],
                 ],
               ),
@@ -1125,17 +1124,78 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
     );
   }
 
+  List<Widget> _buildSignOutSection(
+    BuildContext context, {
+    required bool busy,
+  }) {
+    return <Widget>[
+      const Divider(key: Key('cloud_sync_sign_out_divider')),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+        child: Center(
+          child: TextButton(
+            key: const Key('cloud_sync_sign_out'),
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(context).colorScheme.error,
+            ),
+            onPressed: busy ? null : () => unawaited(_confirmSignOut()),
+            child: const Text('退出并清除本地同步凭证'),
+          ),
+        ),
+      ),
+    ];
+  }
+
+  Widget _buildFirstRunJoinCard(BuildContext context, {required bool busy}) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+      child: Container(
+        key: const Key('cloud_sync_first_run_join_card'),
+        decoration: BoxDecoration(
+          color: colorScheme.surfaceContainerLowest,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: colorScheme.outlineVariant),
+        ),
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Text('已有同步设备？', style: theme.textTheme.titleSmall),
+            const SizedBox(height: 4),
+            Text(
+              '使用 6 位配对码或已有口令接入云端数据',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 12),
+            _buildPairingNewDeviceSection(
+              context,
+              busy: busy,
+              showHeader: false,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildPairingNewDeviceSection(
     BuildContext context, {
     required bool busy,
+    bool showHeader = true,
   }) {
     final theme = Theme.of(context);
     return Column(
       key: const Key('cloud_sync_pairing_new_section'),
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        Text('在新设备上加入或恢复', style: theme.textTheme.titleSmall),
-        const SizedBox(height: 8),
+        if (showHeader) ...<Widget>[
+          Text('在新设备上加入或恢复', style: theme.textTheme.titleSmall),
+          const SizedBox(height: 8),
+        ],
         TextField(
           key: const Key('cloud_sync_pair_input'),
           controller: _pairInput,
@@ -1159,15 +1219,14 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
           ),
         ),
         const SizedBox(height: 12),
-        TextField(
-          key: const Key('cloud_sync_recovery_input'),
+        _MaskedPassphraseField(
+          fieldKey: const Key('cloud_sync_recovery_input'),
+          toggleKey: const Key('cloud_sync_recovery_toggle_visibility'),
           controller: _recoveryInput,
           focusNode: _recoveryInputFocus,
           enabled: !busy,
-          decoration: const InputDecoration(
-            labelText: '恢复码或自定义口令',
-            hintText: '输入自定义口令或 WNCG-... 恢复码',
-          ),
+          labelText: '恢复码或自定义口令',
+          hintText: '输入自定义口令或 WNCG-... 恢复码',
         ),
         const SizedBox(height: 8),
         Align(
@@ -1278,6 +1337,101 @@ class _CloudSyncScreenState extends State<CloudSyncScreen> {
               ],
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _MaskedPassphraseField extends StatefulWidget {
+  const _MaskedPassphraseField({
+    required this.fieldKey,
+    required this.controller,
+    required this.enabled,
+    required this.labelText,
+    this.toggleKey,
+    this.focusNode,
+    this.hintText,
+    this.errorText,
+    this.obscureText,
+    this.onToggleObscure,
+    this.onChanged,
+    this.onSubmitted,
+    this.isDense = false,
+    this.contentPadding,
+    this.filled = false,
+    this.fillColor,
+    this.border,
+  });
+
+  final Key fieldKey;
+  final Key? toggleKey;
+  final TextEditingController controller;
+  final FocusNode? focusNode;
+  final bool enabled;
+  final String labelText;
+  final String? hintText;
+  final String? errorText;
+  final bool? obscureText;
+  final VoidCallback? onToggleObscure;
+  final ValueChanged<String>? onChanged;
+  final ValueChanged<String>? onSubmitted;
+  final bool isDense;
+  final EdgeInsetsGeometry? contentPadding;
+  final bool filled;
+  final Color? fillColor;
+  final InputBorder? border;
+
+  @override
+  State<_MaskedPassphraseField> createState() => _MaskedPassphraseFieldState();
+}
+
+class _MaskedPassphraseFieldState extends State<_MaskedPassphraseField> {
+  bool _internalObscure = true;
+
+  bool get _obscured => widget.obscureText ?? _internalObscure;
+
+  void _toggleObscure() {
+    if (widget.onToggleObscure != null) {
+      widget.onToggleObscure!();
+      return;
+    }
+    setState(() {
+      _internalObscure = !_internalObscure;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final obscured = _obscured;
+    return TextField(
+      key: widget.fieldKey,
+      controller: widget.controller,
+      focusNode: widget.focusNode,
+      enabled: widget.enabled,
+      obscureText: obscured,
+      autocorrect: false,
+      enableSuggestions: false,
+      onChanged: widget.onChanged,
+      onSubmitted: widget.onSubmitted,
+      decoration: InputDecoration(
+        isDense: widget.isDense,
+        contentPadding: widget.contentPadding,
+        labelText: widget.labelText,
+        hintText: widget.hintText,
+        errorText: widget.errorText,
+        filled: widget.filled,
+        fillColor: widget.fillColor,
+        border: widget.border,
+        suffixIcon: IconButton(
+          key: widget.toggleKey,
+          tooltip: obscured ? '显示口令' : '隐藏口令',
+          onPressed: _toggleObscure,
+          icon: Icon(
+            obscured
+                ? Icons.visibility_outlined
+                : Icons.visibility_off_outlined,
+          ),
         ),
       ),
     );

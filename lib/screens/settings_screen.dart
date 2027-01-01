@@ -21,6 +21,8 @@ import 'package:wnacg/screens/site_login_screen.dart';
 import '../backend/cloud_sync/cloud_sync_binding.dart';
 import '../configs/android_display_mode.dart';
 import '../configs/app_orientation.dart';
+import '../configs/app_update.dart';
+import '../configs/app_update_state.dart';
 import '../configs/auto_clean.dart';
 import '../configs/content_convert.dart';
 import '../configs/download_foreground_notice.dart';
@@ -35,6 +37,7 @@ import '../configs/numeric_search_source.dart';
 import '../configs/pager_column_number.dart';
 import '../configs/pager_controller_mode.dart';
 import '../configs/pager_view_mode.dart';
+import '../configs/privacy_shield.dart';
 import '../configs/reader_background.dart';
 import '../configs/reader_controller_type.dart';
 import '../configs/reader_direction.dart';
@@ -64,6 +67,13 @@ const Key settingsCategoryReadingKey = Key('SETTINGS_CATEGORY_READING');
 const Key settingsCategoryStorageKey = Key('SETTINGS_CATEGORY_STORAGE');
 const Key settingsLabEntryKey = Key('SETTINGS_LAB_ENTRY');
 const Key settingsCategoryAboutKey = Key('SETTINGS_CATEGORY_ABOUT');
+const Key settingsUpdateBannerKey = Key('SETTINGS_UPDATE_BANNER');
+const Key settingsUpdateBannerDismissKey = Key(
+  'SETTINGS_UPDATE_BANNER_DISMISS',
+);
+const Key settingsUpdateBannerViewKey = Key('SETTINGS_UPDATE_BANNER_VIEW');
+const Key settingsUpdateBannerIgnoreKey = Key('SETTINGS_UPDATE_BANNER_IGNORE');
+const Key settingsAboutUpdateBadgeKey = Key('SETTINGS_ABOUT_UPDATE_BADGE');
 const Key settingsThirdPartyLicensesKey = ValueKey<String>(
   'settings_third_party_licenses',
 );
@@ -256,58 +266,236 @@ class SettingsScreen extends StatelessWidget {
           ),
         ],
       ),
-      body: ListView(
-        children: [
-          _SettingsHubTile(
-            tileKey: settingsCategoryAccountKey,
-            icon: Icons.person_outline,
-            title: '账号与同步',
-            subtitle: '登录状态、云同步与本地备份',
-            onTap: () => _openCategory(context, SettingsCategory.account),
+      body: ValueListenableBuilder<AppUpdateState>(
+        valueListenable: appUpdateState,
+        builder: (BuildContext context, AppUpdateState updateState, _) {
+          final release = updateState.availableRelease;
+          return ListView(
+            children: [
+              if (updateState.showSettingsBanner && release != null)
+                _SettingsUpdateBannerCard(
+                  release: release,
+                  channel: updateState.channel,
+                  onDismiss: appUpdateState.dismissBanner,
+                  onIgnore: () =>
+                      unawaited(appUpdateState.ignoreRelease(release)),
+                  onViewUpdate: () => unawaited(
+                    openDiscoveredAppUpdate(
+                      context,
+                      release: release,
+                      channel: updateState.channel,
+                    ),
+                  ),
+                ),
+              _SettingsHubTile(
+                tileKey: settingsCategoryAccountKey,
+                icon: Icons.person_outline,
+                title: '账号与同步',
+                subtitle: '登录状态、云同步与本地备份',
+                onTap: () => _openCategory(context, SettingsCategory.account),
+              ),
+              _SettingsHubTile(
+                tileKey: settingsCategoryNetworkKey,
+                icon: Icons.public_outlined,
+                title: '网络与搜索',
+                subtitle: '分流地址、加密 DNS、搜索来源、网络策略与验证重置',
+                onTap: () => _openCategory(context, SettingsCategory.network),
+              ),
+              _SettingsHubTile(
+                tileKey: settingsCategoryAppearanceKey,
+                icon: Icons.palette_outlined,
+                title: '外观与显示',
+                subtitle: '主题模式、配色、隐私保护与列表排版',
+                onTap: () =>
+                    _openCategory(context, SettingsCategory.appearance),
+              ),
+              _SettingsHubTile(
+                tileKey: settingsCategoryReadingKey,
+                icon: Icons.menu_book_outlined,
+                title: '阅读',
+                subtitle: '阅读方向、模式、背景、缩放与触控分区',
+                onTap: () => _openCategory(context, SettingsCategory.reading),
+              ),
+              _SettingsHubTile(
+                tileKey: settingsCategoryStorageKey,
+                icon: Icons.download_outlined,
+                title: '下载与存储',
+                subtitle: '离线下载、缓存与自动清理',
+                onTap: () => _openCategory(context, SettingsCategory.storage),
+              ),
+              _SettingsHubTile(
+                tileKey: settingsLabEntryKey,
+                icon: Icons.science_outlined,
+                title: '实验室',
+                subtitle: '发现筛选、画师关注与阅读统计等可选实验功能',
+                onTap: () => _openLab(context),
+              ),
+              _SettingsHubTile(
+                tileKey: settingsCategoryAboutKey,
+                icon: Icons.info_outline,
+                title: '关于与许可',
+                subtitle: '软件版本、第三方开源许可与诊断日志',
+                trailingBadge: updateState.hasUnignoredUpdate
+                    ? const _SettingsUpdateBadge()
+                    : null,
+                onTap: () => _openCategory(context, SettingsCategory.about),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _SettingsUpdateBadge extends StatelessWidget {
+  const _SettingsUpdateBadge();
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return Container(
+      key: settingsAboutUpdateBadgeKey,
+      margin: const EdgeInsets.only(right: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      decoration: BoxDecoration(
+        color: colorScheme.error.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Text(
+        '新版本',
+        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+          color: colorScheme.error,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+}
+
+class _SettingsUpdateBannerCard extends StatelessWidget {
+  final AppUpdateRelease release;
+  final AppChannel channel;
+  final VoidCallback onDismiss;
+  final VoidCallback onIgnore;
+  final VoidCallback onViewUpdate;
+
+  const _SettingsUpdateBannerCard({
+    required this.release,
+    required this.channel,
+    required this.onDismiss,
+    required this.onIgnore,
+    required this.onViewUpdate,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
+    final isBeta = channel == AppChannel.beta;
+    final accent = dark ? Colors.pink.shade200 : Colors.pink.shade700;
+    final background = accent.withValues(alpha: dark ? 0.14 : 0.08);
+    final borderColor = accent.withValues(alpha: dark ? 0.32 : 0.25);
+    final versionLabel = isBeta
+        ? '发现 Beta ${release.version.displayName}'
+        : '发现新版本 ${release.version.displayName}';
+    final size = release.apkSize;
+    final sizeLabel = (size != null && size > 0)
+        ? formatUpdateBytes(size)
+        : null;
+    final notes = release.releaseNotes.replaceAll('**', '').trim();
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      child: Material(
+        key: settingsUpdateBannerKey,
+        color: background,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: borderColor),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onViewUpdate,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 12, 8, 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    Icon(Icons.system_update_outlined, size: 20, color: accent),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Wrap(
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 8,
+                        runSpacing: 2,
+                        children: <Widget>[
+                          Text(
+                            versionLabel,
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                              color: colorScheme.onSurface,
+                            ),
+                          ),
+                          if (sizeLabel != null)
+                            Text(
+                              sizeLabel,
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      key: settingsUpdateBannerDismissKey,
+                      tooltip: '关闭提示',
+                      visualDensity: VisualDensity.compact,
+                      icon: const Icon(Icons.close, size: 18),
+                      onPressed: onDismiss,
+                    ),
+                  ],
+                ),
+                if (notes.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 4),
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: Text(
+                      notes,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 8),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: <Widget>[
+                    if (!release.isCritical) ...[
+                      TextButton(
+                        key: settingsUpdateBannerIgnoreKey,
+                        onPressed: onIgnore,
+                        child: const Text('忽略此版本'),
+                      ),
+                      const SizedBox(width: 8),
+                    ],
+                    FilledButton(
+                      key: settingsUpdateBannerViewKey,
+                      onPressed: onViewUpdate,
+                      child: const Text('查看更新'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
-          _SettingsHubTile(
-            tileKey: settingsCategoryNetworkKey,
-            icon: Icons.public_outlined,
-            title: '网络与搜索',
-            subtitle: '分流地址、加密 DNS、搜索来源、网络策略与验证重置',
-            onTap: () => _openCategory(context, SettingsCategory.network),
-          ),
-          _SettingsHubTile(
-            tileKey: settingsCategoryAppearanceKey,
-            icon: Icons.palette_outlined,
-            title: '外观与显示',
-            subtitle: '主题模式、配色、屏幕方向与列表排版',
-            onTap: () => _openCategory(context, SettingsCategory.appearance),
-          ),
-          _SettingsHubTile(
-            tileKey: settingsCategoryReadingKey,
-            icon: Icons.menu_book_outlined,
-            title: '阅读',
-            subtitle: '阅读方向、模式、背景、缩放与触控分区',
-            onTap: () => _openCategory(context, SettingsCategory.reading),
-          ),
-          _SettingsHubTile(
-            tileKey: settingsCategoryStorageKey,
-            icon: Icons.download_outlined,
-            title: '下载与存储',
-            subtitle: '离线下载、缓存与自动清理',
-            onTap: () => _openCategory(context, SettingsCategory.storage),
-          ),
-          _SettingsHubTile(
-            tileKey: settingsLabEntryKey,
-            icon: Icons.science_outlined,
-            title: '实验室',
-            subtitle: '发现筛选、画师关注与阅读统计等可选实验功能',
-            onTap: () => _openLab(context),
-          ),
-          _SettingsHubTile(
-            tileKey: settingsCategoryAboutKey,
-            icon: Icons.info_outline,
-            title: '关于与许可',
-            subtitle: '软件版本、第三方开源许可与诊断日志',
-            onTap: () => _openCategory(context, SettingsCategory.about),
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -318,6 +506,7 @@ class _SettingsHubTile extends StatelessWidget {
   final IconData icon;
   final String title;
   final String subtitle;
+  final Widget? trailingBadge;
   final VoidCallback onTap;
 
   const _SettingsHubTile({
@@ -325,6 +514,7 @@ class _SettingsHubTile extends StatelessWidget {
     required this.icon,
     required this.title,
     required this.subtitle,
+    this.trailingBadge,
     required this.onTap,
   });
 
@@ -335,7 +525,15 @@ class _SettingsHubTile extends StatelessWidget {
       leading: Icon(icon),
       title: Text(title),
       subtitle: Text(subtitle),
-      trailing: const Icon(Icons.chevron_right),
+      trailing: trailingBadge == null
+          ? const Icon(Icons.chevron_right)
+          : Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                trailingBadge!,
+                const Icon(Icons.chevron_right),
+              ],
+            ),
       onTap: onTap,
     );
   }
@@ -471,6 +669,18 @@ class _SettingsCategoryScreenState extends State<SettingsCategoryScreen> {
               defaultTargetPlatform == TargetPlatform.iOS)
             _slot('appearance_app_orientation', appOrientationWidget()),
           const Divider(),
+          const _SettingsSectionHeader('隐私保护'),
+          _slot(
+            'appearance_privacy_background_blur',
+            privacyBackgroundBlurSetting(),
+          ),
+          if (defaultTargetPlatform == TargetPlatform.android)
+            _slot(
+              'appearance_privacy_block_screenshots',
+              privacyBlockScreenshotsSetting(),
+            ),
+          const PrivacyShieldPreviewCard(),
+          const Divider(),
           _slot('appearance_pager_view_mode', pagerViewModeSetting()),
           _slot(
             'appearance_pager_controller_mode',
@@ -562,6 +772,7 @@ class _SettingsCategoryScreenState extends State<SettingsCategoryScreen> {
       case SettingsCategory.about:
         return <Widget>[
           _slot('about_version', const VersionInfo()),
+          _slot('about_auto_update_check', autoUpdateCheckSetting()),
           _slot('about_third_party_licenses', const _ThirdPartyLicensesTile()),
           _slot('about_diagnostic_log', const _DiagnosticLogTile()),
         ];

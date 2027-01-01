@@ -133,6 +133,13 @@ class MainActivity : FlutterActivity() {
                         setDisplayCutoutMode(call.argument<Boolean>("showInCutout") == true)
                         result.success(null)
                     }
+                    "androidSetWindowPrivacy" -> {
+                        setWindowPrivacy(
+                            hideRecents = call.argument<Boolean>("hideRecents") == true,
+                            blockScreenshots = call.argument<Boolean>("blockScreenshots") == true,
+                        )
+                        result.success(null)
+                    }
                     "androidDownloadNotice" -> {
                         try {
                             androidDownloadNotice(call.argument<Boolean>("flag") == true)
@@ -638,6 +645,30 @@ class MainActivity : FlutterActivity() {
         if (attrs.layoutInDisplayCutoutMode != mode) {
             attrs.layoutInDisplayCutoutMode = mode
             currentWindow.attributes = attrs
+        }
+    }
+
+    private fun setWindowPrivacy(hideRecents: Boolean, blockScreenshots: Boolean) {
+        if (isFinishing || isDestroyed) return
+        val policy = AndroidPlatformHelpers.resolveWindowPrivacyPolicy(
+            sdkInt = Build.VERSION.SDK_INT,
+            hideRecents = hideRecents,
+            blockScreenshots = blockScreenshots,
+        )
+        val currentWindow = window
+        if (currentWindow != null) {
+            if (policy.setFlagSecure) {
+                currentWindow.setFlags(
+                    WindowManager.LayoutParams.FLAG_SECURE,
+                    WindowManager.LayoutParams.FLAG_SECURE,
+                )
+            } else {
+                currentWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+        val recentsEnabled = policy.recentsScreenshotEnabled
+        if (recentsEnabled != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            setRecentsScreenshotEnabled(recentsEnabled)
         }
     }
 

@@ -3,11 +3,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:wnacg/backend/downloads.dart'
     show downloadStatusFailed, downloadStatusPending, downloadStatusSuccess;
 import 'package:wnacg/basic/entities.dart';
+import 'package:wnacg/configs/feed_network.dart';
 import 'package:wnacg/lab/shelf/later_controller.dart';
 import 'package:wnacg/lab/shelf/shelf_models.dart';
 import 'package:wnacg/lab/shelf/shelf_repository.dart';
 import 'package:wnacg/lab/shelf/shelf_screen.dart';
 import 'package:wnacg/lab/shelf/shelf_store.dart';
+import 'package:wnacg/screens/components/batch_download_helper.dart';
 
 import 'support/shelf_fakes.dart';
 
@@ -616,10 +618,25 @@ void main() {
           },
         );
 
+        final policy =
+            FeedNetworkPolicy.forTesting(
+                loadProperty: () async => '',
+                saveProperty: (_) async {},
+                monitorNetwork: false,
+              )
+              ..setDownloadOnlyWifi(false)
+              ..debugSetKind(FeedNetworkKind.wifi);
+        addTearDown(policy.dispose);
+
         await tester.pumpWidget(
           MaterialApp(
             home: ShelfScreen(
               repositoryForTest: repo,
+              batchDownloadStatusLookupForTest: (_) async => const <int, int>{
+                302: downloadStatusSuccess,
+                303: downloadStatusFailed,
+              },
+              networkPolicyForTest: policy,
               onPushToDownloadsForTest: (comics) async {
                 pushedDownloads.add(comics);
               },
@@ -676,14 +693,28 @@ void main() {
         expect(markers[302]?.tags, <String>['独有B', '新批次']);
         expect(markers[303]?.tags, <String>['新批次']);
 
-        // 3. Batch Download -> queues only eligible 301 and 303 (skips completed 302)
+        // 3. Batch Download -> shows confirmation dialog, queues eligible 301 and 303 (skips completed 302), exits selection mode
         await tester.tap(find.byKey(shelfBatchDownloadButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(batchDownloadConfirmDialogKey), findsOneWidget);
+        expect(find.text('将加入下载队列：2 部作品'), findsOneWidget);
+        expect(find.text('已跳过：1 部（已下载或在下载队列中）'), findsOneWidget);
+        await tester.tap(find.byKey(batchDownloadConfirmButtonKey));
         await tester.pumpAndSettle();
         expect(pushedDownloads.length, 1);
         expect(pushedDownloads.single.map((c) => c.id).toSet(), <int>{
           301,
           303,
         });
+        expect(find.byKey(shelfSelectionBottomBarKey), findsNothing);
+
+        // Dismiss confirmation SnackBar, then re-enter selection mode and select all for Step 4
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pumpAndSettle();
+        await tester.longPress(find.byKey(const ValueKey<int>(301)));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(shelfSelectionSelectAllButtonKey));
+        await tester.pumpAndSettle();
 
         // 4. Batch Remove Markers -> requires confirmation, removes markers, exits selection mode
         await tester.tap(find.byKey(shelfBatchRemoveMarkersButtonKey));
@@ -830,6 +861,146 @@ void main() {
         expect(find.byKey(shelfBatchRemoveMarkersButtonKey), findsOneWidget);
         expect(find.byKey(shelfBatchDeleteHistoryButtonKey), findsOneWidget);
         expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'batch Download cancel keeps selection mode open and does not enqueue',
+      (tester) async {
+        final pushedDownloads = <List<ComicSimple>>[];
+        final repo = _BatchFakeShelfRepository(
+          histories: <ShelfHistoryRecord>[
+            _history(601, '取消测试一'),
+            _history(602, '取消测试二'),
+          ],
+        );
+        final policy =
+            FeedNetworkPolicy.forTesting(
+                loadProperty: () async => '',
+                saveProperty: (_) async {},
+                monitorNetwork: false,
+              )
+              ..setDownloadOnlyWifi(false)
+              ..debugSetKind(FeedNetworkKind.wifi);
+        addTearDown(policy.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ShelfScreen(
+              repositoryForTest: repo,
+              batchDownloadStatusLookupForTest: (_) async => const <int, int>{},
+              networkPolicyForTest: policy,
+              onPushToDownloadsForTest: (comics) async {
+                pushedDownloads.add(comics);
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.longPress(find.byKey(const ValueKey<int>(601)));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(shelfSelectionSelectAllButtonKey));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(shelfBatchDownloadButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(batchDownloadConfirmDialogKey), findsOneWidget);
+        expect(find.text('来源：本地数据'), findsOneWidget);
+        expect(find.text('将加入下载队列：2 部作品'), findsOneWidget);
+
+        await tester.tap(find.byKey(batchDownloadCancelButtonKey));
+        await tester.pumpAndSettle();
+
+        expect(pushedDownloads, isEmpty);
+        expect(find.byKey(shelfSelectionBottomBarKey), findsOneWidget);
+        expect(find.text('已选 2 项'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'batch Download uses live status lookup to skip newly downloaded/pending items and shows Wi-Fi-only pause notice',
+      (tester) async {
+        final pushedDownloads = <List<ComicSimple>>[];
+        final repo = _BatchFakeShelfRepository(
+          histories: <ShelfHistoryRecord>[
+            _history(701, '实时状态一'),
+            _history(702, '实时状态二'),
+            _history(703, '实时状态三'),
+          ],
+        );
+        final policy =
+            FeedNetworkPolicy.forTesting(
+                loadProperty: () async => '',
+                saveProperty: (_) async {},
+                monitorNetwork: false,
+              )
+              ..setDownloadOnlyWifi(true)
+              ..debugSetKind(FeedNetworkKind.mobile);
+        addTearDown(policy.dispose);
+
+        var liveStatuses = const <int, int>{
+          702: downloadStatusSuccess,
+          703: downloadStatusPending,
+        };
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ShelfScreen(
+              repositoryForTest: repo,
+              batchDownloadStatusLookupForTest: (_) async => liveStatuses,
+              networkPolicyForTest: policy,
+              onPushToDownloadsForTest: (comics) async {
+                pushedDownloads.add(comics);
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.longPress(find.byKey(const ValueKey<int>(701)));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(shelfSelectionSelectAllButtonKey));
+        await tester.pumpAndSettle();
+
+        // First: all items appear eligible in memory, but live lookup skips 702 & 703
+        // and Wi-Fi-only notice is shown because policy is on mobile.
+        await tester.tap(find.byKey(shelfBatchDownloadButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(batchDownloadConfirmDialogKey), findsOneWidget);
+        expect(find.text('将加入下载队列：1 部作品'), findsOneWidget);
+        expect(find.text('已跳过：2 部（已下载或在下载队列中）'), findsOneWidget);
+        expect(find.byKey(batchDownloadWifiNoticeKey), findsOneWidget);
+
+        // Cancel and simulate all items becoming pending/downloaded before retry.
+        await tester.tap(find.byKey(batchDownloadCancelButtonKey));
+        await tester.pumpAndSettle();
+
+        liveStatuses = const <int, int>{
+          701: downloadStatusPending,
+          702: downloadStatusSuccess,
+          703: downloadStatusPending,
+        };
+        await tester.tap(find.byKey(shelfBatchDownloadButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(batchDownloadConfirmDialogKey), findsNothing);
+        expect(find.text('所选作品均已下载或在下载队列中'), findsOneWidget);
+        expect(find.byKey(shelfSelectionBottomBarKey), findsOneWidget);
+        expect(pushedDownloads, isEmpty);
+
+        // Now make 701 eligible again and confirm -> enqueues 701 and exits selection mode.
+        liveStatuses = const <int, int>{
+          702: downloadStatusSuccess,
+          703: downloadStatusPending,
+        };
+        await tester.tap(find.byKey(shelfBatchDownloadButtonKey));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(batchDownloadConfirmButtonKey));
+        await tester.pumpAndSettle();
+
+        expect(pushedDownloads.length, 1);
+        expect(pushedDownloads.single.map((c) => c.id).toList(), <int>[701]);
+        expect(find.byKey(shelfSelectionBottomBarKey), findsNothing);
       },
     );
   });

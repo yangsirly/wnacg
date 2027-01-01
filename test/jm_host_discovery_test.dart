@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -420,6 +421,75 @@ void main() {
         ],
       );
     });
+
+    test(
+      'overrideClient neither reads nor populates provider cache or in-flight work',
+      () async {
+        final now = DateTime.utc(2026, 12, 22, 1, 0, 0);
+        var defaultCalls = 0;
+        final defaultInFlight = Completer<void>();
+        final defaultStarted = Completer<void>();
+        final defaultClient = MockClient((request) async {
+          defaultCalls++;
+          if (defaultCalls == 1) {
+            if (!defaultStarted.isCompleted) defaultStarted.complete();
+            await defaultInFlight.future;
+          }
+          return _htmlResponse(
+            '<div class="international"><span>jm-comic1.club</span></div>',
+          );
+        });
+
+        final provider = JmPublishPageHostProvider(
+          client: defaultClient,
+          cacheTtl: const Duration(minutes: 15),
+          failureCacheTtl: const Duration(minutes: 1),
+          clock: () => now,
+        );
+
+        // Failed overrideClient call must not populate failureCacheTtl.
+        final failingOverride = MockClient((request) async {
+          return _htmlResponse('blocked', statusCode: 503);
+        });
+        expect(await provider(overrideClient: failingOverride), isEmpty);
+
+        // Successful overrideClient call must not populate provider cache.
+        var overrideCalls = 0;
+        final overrideClient = MockClient((request) async {
+          overrideCalls++;
+          return _htmlResponse(
+            '<div class="international"><span>jmcomic9.me</span></div>',
+          );
+        });
+        expect(
+          await provider(overrideClient: overrideClient),
+          const ['jmcomic9.me'],
+        );
+        expect(overrideCalls, 1);
+        expect(defaultCalls, 0);
+
+        // Concurrent default call and overrideClient call do not share _inFlight.
+        final pendingDefault = provider();
+        await defaultStarted.future;
+        expect(
+          await provider(overrideClient: overrideClient),
+          const ['jmcomic9.me'],
+        );
+        expect(overrideCalls, 2);
+        defaultInFlight.complete();
+        expect(await pendingDefault, const ['jm-comic1.club']);
+        expect(defaultCalls, 1);
+
+        // Warm default cache is still bypassed by overrideClient and still served to default callers.
+        expect(
+          await provider(overrideClient: overrideClient),
+          const ['jmcomic9.me'],
+        );
+        expect(overrideCalls, 3);
+        expect(await provider(), const ['jm-comic1.club']);
+        expect(defaultCalls, 1);
+      },
+    );
   });
 
   group('fetchJmAlbumMetadata dynamic discovery integration', () {

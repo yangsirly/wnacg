@@ -37,6 +37,21 @@ void main() {
     };
 
     test('registry counts and shared key coverage match specification', () {
+      expect(deviceLocalUpdateKeys, {
+        'app_update.cached_release',
+        'app_update.last_prompted_version',
+        'app_update.auto_check',
+        'app_update.last_checked_at',
+        'app_update.ignored_version',
+      });
+      expect(
+        deviceLocalUpdateKeys.intersection(cloudSyncSettingsKeys),
+        isEmpty,
+      );
+      expect(
+        deviceLocalUpdateKeys.intersection(deviceLocalBackupPropertyKeys),
+        isEmpty,
+      );
       expect(portableSettingsKeys.length, 68);
       expect(portableThemeKeys.length, 4);
       expect(portableThemeKeys, contains(portableThemeModeKey));

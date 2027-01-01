@@ -242,10 +242,46 @@ void main() {
           '无修正',
         ]);
 
-        // Delete template.
+        // Delete template and restore it via restoreSearchExclusionTemplate.
+        final deletedSnapshot = searchExclusionTemplates.first;
         expect(await deleteSearchExclusionTemplate('restored_tpl'), isTrue);
         expect(searchExclusionTemplates, isEmpty);
         expect(await deleteSearchExclusionTemplate('missing'), isFalse);
+
+        final restored = await restoreSearchExclusionTemplate(
+          deletedSnapshot,
+          index: 0,
+        );
+        expect(restored, isNotNull);
+        expect(restored!.id, 'restored_tpl');
+        expect(restored.name, '备份恢复模板');
+        expect(restored.tags, const <String>['全彩', '无修正']);
+        expect(restored.updatedAtMs, 4000);
+        expect(searchExclusionTemplates, hasLength(1));
+
+        // Restoring an already-existing id is a no-op (no duplicates).
+        final duplicateRestore = await restoreSearchExclusionTemplate(
+          deletedSnapshot,
+        );
+        expect(duplicateRestore?.id, 'restored_tpl');
+        expect(searchExclusionTemplates, hasLength(1));
+
+        // Blank id or name is rejected.
+        expect(
+          await restoreSearchExclusionTemplate(
+            const SearchExclusionTemplate(
+              id: '   ',
+              name: '无效',
+              tags: <String>['NTR'],
+              updatedAtMs: 0,
+            ),
+          ),
+          isNull,
+        );
+
+        // Clean up.
+        expect(await deleteSearchExclusionTemplate('restored_tpl'), isTrue);
+        expect(searchExclusionTemplates, isEmpty);
       },
     );
   });
@@ -359,13 +395,14 @@ void main() {
         expect(find.text('排除模板'), findsOneWidget);
         expect(find.text('日常避雷 (2)'), findsOneWidget);
         expect(find.byKey(searchExclusionManageTemplatesKey), findsOneWidget);
-        // No active exclusions yet, so 存为模板 is hidden.
-        expect(find.byKey(searchExclusionSaveTemplateChipKey), findsNothing);
-        // Lab Recommend is disabled, so preference chips remain hidden.
+        expect(find.byKey(searchExclusionMenuButtonKey), findsOneWidget);
+        // Redundant 套用偏好排除 chip is never rendered on Row 1.
         expect(
           find.byKey(searchExclusionImportPreferencesChipKey),
           findsNothing,
         );
+        // Secondary actions live inside the 模板与偏好 menu, not directly on Row 1.
+        expect(find.byKey(searchExclusionSaveTemplateChipKey), findsNothing);
         expect(
           find.byKey(searchExclusionSaveToPreferencesChipKey),
           findsNothing,
@@ -382,14 +419,21 @@ void main() {
         expect(requestCount, 1);
         expect(find.text('-重口'), findsOneWidget);
         expect(find.text('-NTR'), findsOneWidget);
-        expect(find.byKey(searchExclusionSaveTemplateChipKey), findsOneWidget);
         expect(find.text('[重口] 标题命中作品'), findsNothing);
         expect(find.text('缓存标签命中作品'), findsNothing);
         expect(find.text('[汉化] 纯爱日常'), findsOneWidget);
         expect(find.text('已隐藏 2 项'), findsOneWidget);
         expect(find.byKey(searchExclusionUndoKey), findsOneWidget);
 
-        // Tap 存为模板 to save active exclusions under a new name.
+        // Open 模板与偏好 menu and tap 存为模板 to save active exclusions under a new name.
+        await tester.tap(find.byKey(searchExclusionMenuButtonKey));
+        await tester.pumpAndSettle();
+        expect(find.byKey(searchExclusionSaveTemplateChipKey), findsOneWidget);
+        expect(find.text('保存为本地快捷模板'), findsOneWidget);
+        expect(
+          find.byKey(searchExclusionSaveToPreferencesChipKey),
+          findsNothing,
+        );
         await tester.tap(find.byKey(searchExclusionSaveTemplateChipKey));
         await tester.pumpAndSettle();
         expect(find.byKey(saveExclusionTemplateDialogKey), findsOneWidget);
@@ -436,6 +480,10 @@ void main() {
         );
         expect(rawTemplate.tags, const <String>['生肉', '机翻']);
 
+        // Let the create confirmation SnackBar dismiss before tapping the bottom row.
+        await tester.pump(const Duration(seconds: 3));
+        await tester.pumpAndSettle();
+
         // Edit the created template (rename + remove one tag).
         await tester.tap(
           find.byKey(
@@ -467,12 +515,46 @@ void main() {
         expect(renamed.name, '仅汉化');
         expect(renamed.tags, const <String>['生肉']);
 
-        // Delete the original preset from the management sheet.
-        await tester.tap(
-          find.byKey(
-            ValueKey<String>('MANAGE_EXCLUSION_TEMPLATE_DELETE_${preset.id}'),
-          ),
+        // Delete the original preset from the management sheet:
+        // 1) Canceling the confirmation dialog keeps the template intact.
+        final deletePresetBtn = find.byKey(
+          ValueKey<String>('MANAGE_EXCLUSION_TEMPLATE_DELETE_${preset.id}'),
         );
+        await tester.tap(deletePresetBtn);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(deleteExclusionTemplateConfirmDialogKey),
+          findsOneWidget,
+        );
+        expect(find.textContaining('日常避雷'), findsWidgets);
+        expect(find.textContaining('共 2 个标签'), findsOneWidget);
+        await tester.tap(find.byKey(deleteExclusionTemplateCancelButtonKey));
+        await tester.pumpAndSettle();
+        expect(searchExclusionTemplates.any((t) => t.id == preset.id), isTrue);
+
+        // 2) Confirming deletes the template and shows a snackbar with 撤销.
+        await tester.tap(deletePresetBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(deleteExclusionTemplateConfirmButtonKey));
+        await _settleWithIo(tester);
+        expect(searchExclusionTemplates.any((t) => t.id == preset.id), isFalse);
+        expect(find.text('已删除模板「日常避雷」'), findsOneWidget);
+
+        // 3) Tapping 撤销 restores the deleted template with its original tags.
+        await tester.tap(
+          find.descendant(of: find.byType(SnackBar), matching: find.text('撤销')),
+        );
+        await _settleWithIo(tester);
+        final restoredPreset = searchExclusionTemplates.firstWhere(
+          (t) => t.id == preset.id,
+        );
+        expect(restoredPreset.name, '日常避雷');
+        expect(restoredPreset.tags, const <String>['重口', 'NTR']);
+
+        // 4) Delete and confirm again to verify final removal.
+        await tester.tap(deletePresetBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(deleteExclusionTemplateConfirmButtonKey));
         await _settleWithIo(tester);
         expect(searchExclusionTemplates.any((t) => t.id == preset.id), isFalse);
 
@@ -487,7 +569,7 @@ void main() {
     );
 
     testWidgets(
-      'preserves existing Recommend preference chips when Lab Recommend is enabled',
+      'hides empty template strip and groups template/preference actions into 模板与偏好 menu when Lab Recommend is enabled',
       (tester) async {
         site.setSiteHttpClient(
           MockClient(
@@ -518,16 +600,38 @@ void main() {
         );
         await _settleWithIo(tester);
 
-        expect(find.byKey(searchExclusionSaveTemplateChipKey), findsOneWidget);
+        // Zero saved templates -> template strip is completely hidden.
+        expect(find.byKey(searchExclusionTemplateStripKey), findsNothing);
+        expect(find.text('暂无模板'), findsNothing);
+        // Redundant 套用偏好排除 chip is removed from Row 1.
         expect(
           find.byKey(searchExclusionImportPreferencesChipKey),
-          findsOneWidget,
+          findsNothing,
         );
+        expect(find.textContaining('套用偏好排除'), findsNothing);
+        expect(find.byKey(searchExclusionMenuButtonKey), findsOneWidget);
+
+        // Open 模板与偏好 overflow menu to reach secondary actions and passive status.
+        await tester.tap(find.byKey(searchExclusionMenuButtonKey));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(searchExclusionSaveTemplateChipKey), findsOneWidget);
+        expect(find.text('保存为本地快捷模板'), findsOneWidget);
         expect(
           find.byKey(searchExclusionSaveToPreferencesChipKey),
           findsOneWidget,
         );
-        expect(find.byKey(searchExclusionTemplateStripKey), findsOneWidget);
+        expect(find.text('全局隐藏，自动生效'), findsOneWidget);
+        expect(
+          find.byKey(searchExclusionManageTemplatesMenuItemKey),
+          findsOneWidget,
+        );
+        expect(find.text('已自动套用 1 条阅读偏好'), findsOneWidget);
+        expect(
+          find.byKey(searchExclusionAdjustPreferencesMenuItemKey),
+          findsOneWidget,
+        );
+        expect(find.text('调整偏好'), findsOneWidget);
       },
     );
 

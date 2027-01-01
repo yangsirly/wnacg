@@ -7,14 +7,18 @@ import 'package:wnacg/basic/commons.dart';
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/methods.dart';
 import 'package:wnacg/configs/content_convert.dart';
+import 'package:wnacg/configs/feed_network.dart' show FeedNetworkPolicy;
 import 'package:wnacg/configs/themes.dart' show appShouldReduceMotion;
 import 'package:wnacg/screens/comic_info_screen.dart';
+import 'package:wnacg/screens/components/batch_download_helper.dart'
+    show BatchDownloadStatusLookup, confirmAndEnqueueBatchDownload;
 import 'package:wnacg/screens/components/quick_resume.dart'
     show
         QuickResumeHistoryEntry,
-        QuickResumeResolvedTarget,
         buildQuickResumeReaderScreen,
         resolveComicResume;
+import 'package:wnacg/screens/components/skeleton_loader.dart'
+    show ShelfListSkeleton, SkeletonContentSwitcher;
 import 'package:wnacg/screens/download_info_screen.dart';
 
 import '../share/reading_list_codec.dart';
@@ -144,15 +148,13 @@ class ShelfScreen extends StatefulWidget {
   final Future<void> Function()? _onClearAllHistoryForTest;
   final Future<void> Function({int? newerThanMs, int? olderThanMs})?
   _onClearHistoryInRangeForTest;
-  final Future<HistoryEntrySnapshot?> Function(int comicId)?
-  _onLoadHistorySnapshotForTest;
   final Future<bool> Function(HistoryEntrySnapshot snapshot)?
   _onRestoreHistorySnapshotForTest;
   final Future<void> Function(List<ComicSimple> comics)?
   _onPushToDownloadsForTest;
+  final BatchDownloadStatusLookup? _batchDownloadStatusLookupForTest;
+  final FeedNetworkPolicy? _networkPolicyForTest;
   final DateTime Function()? _nowForTest;
-  final Future<QuickResumeResolvedTarget> Function(ShelfItem item)?
-  _resolveResumeForTest;
 
   const ShelfScreen({
     super.key,
@@ -173,17 +175,14 @@ class ShelfScreen extends StatefulWidget {
     Future<void> Function({int? newerThanMs, int? olderThanMs})?
     onClearHistoryInRangeForTest,
     @visibleForTesting
-    Future<HistoryEntrySnapshot?> Function(int comicId)?
-    onLoadHistorySnapshotForTest,
-    @visibleForTesting
     Future<bool> Function(HistoryEntrySnapshot snapshot)?
     onRestoreHistorySnapshotForTest,
     @visibleForTesting
     Future<void> Function(List<ComicSimple> comics)? onPushToDownloadsForTest,
-    @visibleForTesting DateTime Function()? nowForTest,
     @visibleForTesting
-    Future<QuickResumeResolvedTarget> Function(ShelfItem item)?
-    resolveResumeForTest,
+    BatchDownloadStatusLookup? batchDownloadStatusLookupForTest,
+    @visibleForTesting FeedNetworkPolicy? networkPolicyForTest,
+    @visibleForTesting DateTime Function()? nowForTest,
   }) : assert(
          (laterOnly ? 1 : 0) +
                  (historyOnly ? 1 : 0) +
@@ -197,11 +196,11 @@ class ShelfScreen extends StatefulWidget {
        _onDeleteHistoryByIdsForTest = onDeleteHistoryByIdsForTest,
        _onClearAllHistoryForTest = onClearAllHistoryForTest,
        _onClearHistoryInRangeForTest = onClearHistoryInRangeForTest,
-       _onLoadHistorySnapshotForTest = onLoadHistorySnapshotForTest,
        _onRestoreHistorySnapshotForTest = onRestoreHistorySnapshotForTest,
        _onPushToDownloadsForTest = onPushToDownloadsForTest,
-       _nowForTest = nowForTest,
-       _resolveResumeForTest = resolveResumeForTest;
+       _batchDownloadStatusLookupForTest = batchDownloadStatusLookupForTest,
+       _networkPolicyForTest = networkPolicyForTest,
+       _nowForTest = nowForTest;
 
   @override
   State<ShelfScreen> createState() => _ShelfScreenState();
@@ -1013,9 +1012,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
     if (!item.hasViewRecord) return;
     HistoryEntrySnapshot? snapshot;
     try {
-      if (widget._onLoadHistorySnapshotForTest != null) {
-        snapshot = await widget._onLoadHistorySnapshotForTest!(item.comicId);
-      } else if (widget._onDeleteHistoryByIdForTest == null) {
+      if (widget._onDeleteHistoryByIdForTest == null) {
         snapshot = await methods.loadHistoryEntrySnapshot(item.comicId);
       } else if (item.history != null) {
         snapshot = HistoryEntrySnapshot(
@@ -1288,24 +1285,18 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
       _resumingComicId = item.comicId;
     });
     try {
-      final resolver = widget._resolveResumeForTest;
-      final QuickResumeResolvedTarget target;
-      if (resolver != null) {
-        target = await resolver(item);
-      } else {
-        final hydrated = await _hydrateItemForDetail(item);
-        if (!mounted) return;
-        target = await resolveComicResume(
-          QuickResumeHistoryEntry(
-            comicId: hydrated.comicId,
-            title: hydrated.displayTitle,
-            cover: hydrated.coverUrl,
-            favouriteId: 0,
-            lastPage: hydrated.lastPage ?? 0,
-            viewedAt: hydrated.viewedAtMs ?? 0,
-          ),
-        );
-      }
+      final hydrated = await _hydrateItemForDetail(item);
+      if (!mounted) return;
+      final target = await resolveComicResume(
+        QuickResumeHistoryEntry(
+          comicId: hydrated.comicId,
+          title: hydrated.displayTitle,
+          cover: hydrated.coverUrl,
+          favouriteId: 0,
+          lastPage: hydrated.lastPage ?? 0,
+          viewedAt: hydrated.viewedAtMs ?? 0,
+        ),
+      );
       if (!mounted) return;
       setState(() {
         _resumingComicId = null;
@@ -1688,33 +1679,30 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
 
   Future<void> _batchDownload(List<ShelfItem> selectedItems) async {
     if (_batchMutating || selectedItems.isEmpty) return;
-    final eligible = selectedItems
-        .where(_isDownloadEligible)
-        .toList(growable: false);
-    if (eligible.isEmpty) {
-      _showMessage('所选作品均已下载或在下载队列中');
-      return;
-    }
-    final skipped = selectedItems.length - eligible.length;
-    final batch = eligible
-        .map((item) => item.toComicSimple())
-        .toList(growable: false);
-
-    await _runBatchMutation(
-      handleStorageException: false,
-      action: () async {
-        final pusher =
-            widget._onPushToDownloadsForTest ?? methods.pushToDownloads;
-        await pusher(batch);
-        if (!mounted) return;
-        final summary = skipped > 0
-            ? '已将 ${batch.length} 项加入下载队列（已跳过 $skipped 项已下载）'
-            : '已将 ${batch.length} 项加入下载队列';
-        _showMessage(summary);
+    setState(() {
+      _batchMutating = true;
+    });
+    try {
+      final outcome = await confirmAndEnqueueBatchDownload(
+        context,
+        comics: selectedItems.map((item) => item.toComicSimple()),
+        sourceLabel: _screenTitle,
+        statusLookupForTest: widget._batchDownloadStatusLookupForTest,
+        pushToDownloadsForTest: widget._onPushToDownloadsForTest,
+        networkPolicyForTest: widget._networkPolicyForTest,
+      );
+      if (!mounted) return;
+      if (outcome.confirmed && outcome.queuedCount > 0) {
+        _exitSelectionMode();
         unawaited(_load(silent: true));
-      },
-      fallbackErrorMessage: '加入下载队列失败，请重试',
-    );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _batchMutating = false;
+        });
+      }
+    }
   }
 
   Future<void> _batchRemoveMarkers(List<ShelfItem> selectedItems) async {
@@ -2164,7 +2152,9 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
                   ),
           ),
         ),
-        body: _buildBody(context, reduceMotion: reduceMotion),
+        body: SkeletonContentSwitcher(
+          child: _buildBody(context, reduceMotion: reduceMotion),
+        ),
         bottomNavigationBar: AnimatedSwitcher(
           duration: reduceMotion
               ? Duration.zero
@@ -2191,24 +2181,13 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
 
   Widget _buildBody(BuildContext context, {required bool reduceMotion}) {
     if (_loading && _snapshot == null) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const CircularProgressIndicator(),
-              const SizedBox(height: 12),
-              Text('正在加载$_screenTitle…'),
-            ],
-          ),
-        ),
-      );
+      return const ShelfListSkeleton();
     }
 
     if (_loadError != null && _snapshot == null) {
       final theme = Theme.of(context);
       return Center(
+        key: const ValueKey<String>('shelf_body_error'),
         child: Padding(
           padding: const EdgeInsets.all(24),
           child: Column(
@@ -2265,6 +2244,7 @@ class _ShelfScreenState extends State<ShelfScreen> with RouteAware {
         !isHistorySearchActive;
 
     return Column(
+      key: const ValueKey<String>('shelf_body_content'),
       children: [
         _LocalNoticeBanner(
           mode: mode,

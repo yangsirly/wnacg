@@ -265,7 +265,7 @@ void main() {
         PagerViewMode.info,
       ]) {
         testWidgets(
-          '${mode.name} at ${scale}x text scale: clips cards, applies 2-line ellipsis, zero overflow, synced scroll geometry',
+          '${mode.name} at ${scale}x text scale: clips cards, wraps info titles, limits grid titles, zero overflow, synced scroll geometry',
           (tester) async {
             await initEnv(
               tester,
@@ -304,14 +304,19 @@ void main() {
               expect(card.clipBehavior, equals(Clip.antiAlias));
             }
 
-            // All rendered title Text widgets clamp to 2 lines with ellipsis and no trailing newline hack.
+            // Info rows grow with their content. Grid cells retain two lines.
             final titleTexts = tester
                 .widgetList<Text>(find.text(sampleComics.first.title))
                 .toList();
             expect(titleTexts, isNotEmpty);
             for (final text in titleTexts) {
-              expect(text.maxLines, equals(2));
-              expect(text.overflow, equals(TextOverflow.ellipsis));
+              if (mode == PagerViewMode.info) {
+                expect(text.maxLines, isNull);
+                expect(text.overflow, isNull);
+              } else {
+                expect(text.maxLines, equals(2));
+                expect(text.overflow, equals(TextOverflow.ellipsis));
+              }
             }
 
             if (mode == PagerViewMode.titleAndCover) {

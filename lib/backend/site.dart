@@ -273,6 +273,7 @@ int? parseWnacgComicId(String raw) {
   final parsed = int.tryParse(match.group(1)!);
   return (parsed != null && parsed > 0) ? parsed : null;
 }
+
 final RegExp _pageInPathPattern = RegExp(r'-page-(\d+)(?:-|\.)');
 final RegExp _seriesPagePlaceholderPattern = RegExp(
   r'\[#page#\]|%5b%23page%23%5d',
@@ -1661,7 +1662,12 @@ FetchComicResult _parseComicListDocument(
   bool includeListedDate = false,
   String? expectedTag,
 }) {
-  final items = document.querySelectorAll('li.gallary_item');
+  final desktop = document.querySelectorAll('li.gallary_item');
+  final items = desktop.isNotEmpty
+      ? desktop
+      : document.querySelectorAll(
+          '.imgBox #classify_container > li, .imgBox ul.col_3_2 > li, .UpdateList .itemBox',
+        );
   final comics = <ComicSimple>[];
   final seenIds = <int>{};
 
@@ -1682,7 +1688,7 @@ FetchComicResult _parseComicListDocument(
   if (comics.isEmpty) {
     if (items.isNotEmpty) {
       throw SiteParseException(
-        'Found ${items.length} li.gallary_item element(s) but none matched '
+        'Found ${items.length} card element(s) but none matched '
         'valid same-origin comic card markup.',
         uri: requestUri ?? baseUri,
       );
@@ -1859,6 +1865,10 @@ ComicInfoResult _parseComicInfoDocument(
 }) {
   final conn = document.querySelector('.uwconn');
   final uinfo = document.querySelector('.uwuinfo');
+  final mobile = document.querySelector('.Introduct_Sub .sub_r');
+  if (conn == null && mobile != null) {
+    return _mobileDetailInfo(document, mobile, baseUri);
+  }
   if (conn == null) {
     throw SiteParseException(
       'Comic detail page is missing .uwconn metadata container.',
@@ -1977,7 +1987,7 @@ FetchComicResult _parseComicChaptersDocument(
   Uri? requestUri,
   int pageNumber = 1,
 }) {
-  if (document.querySelector('.uwconn') == null) {
+  if (document.querySelector('.uwconn, .Introduct_Sub .sub_r') == null) {
     throw SiteParseException(
       'Comic chapters page is missing .uwconn detail container.',
       uri: requestUri ?? baseUri,
@@ -1990,7 +2000,7 @@ FetchComicResult _parseComicChaptersDocument(
   // 1. Check live series compact list (`.sr_compact`) and dedicated chapter
   //    containers first if present in collection HTML.
   final explicitContainers = document.querySelectorAll(
-    '.sr_compact, #chapter_list, .chapter_list, .chapters, .episode_list, .series_list',
+    '.sr_compact, #dv-ch-list, #chapter_list, .chapter_list, .chapters, .episode_list, .series_list',
   );
   for (final container in explicitContainers) {
     if (isInsideBlockedAdNode(container)) {
@@ -2318,7 +2328,10 @@ ComicSimple? _parseComicListItem(
     return null;
   }
 
-  final picAnchor = item.querySelector('.pic_box a[href]');
+  final mobile = !item.classes.contains('gallary_item');
+  final picAnchor = item.querySelector(
+    mobile ? 'a.ImgA[href], .itemImg a[href]' : '.pic_box a[href]',
+  );
   if (picAnchor == null) {
     return null;
   }
@@ -2346,7 +2359,13 @@ ComicSimple? _parseComicListItem(
     return null;
   }
 
-  final title = extractComicTitle(item, picAnchor: picAnchor, img: img);
+  final title = mobile && picAnchor.classes.contains('ImgA')
+      ? cleanHtmlText(
+          item.querySelector('a.txtA')?.text ??
+              picAnchor.querySelector('span:last-child')?.text ??
+              '',
+        )
+      : extractComicTitle(item, picAnchor: picAnchor, img: img);
   if (title.isEmpty) {
     return null;
   }
@@ -2467,7 +2486,9 @@ ComicSimple? _parseChapterAnchor(
     return null;
   }
 
-  final rawChId = anchor.attributes['data-chid']?.trim();
+  final rawChId =
+      (anchor.attributes['data-chid'] ?? anchor.parent?.attributes['data-chid'])
+          ?.trim();
   if (rawChId != null && rawChId.isNotEmpty) {
     final dataChId = int.tryParse(rawChId);
     if (dataChId != null && dataChId > 0 && dataChId != id) {
@@ -2489,7 +2510,10 @@ ComicSimple? _parseChapterAnchor(
   final altTitle = img == null
       ? ''
       : cleanHtmlText(img.attributes['alt'] ?? '');
-  final title = visibleText.isNotEmpty
+  final mobileChapter = anchor.parent?.parent?.id == 'dv-ch-list';
+  final title = mobileChapter && attrTitle.isNotEmpty
+      ? attrTitle
+      : visibleText.isNotEmpty
       ? visibleText
       : (attrTitle.isNotEmpty ? attrTitle : altTitle);
   if (title.isEmpty) {
@@ -2645,7 +2669,9 @@ int _parseMaxPage(
 }) {
   var maxPage = hasComics ? fallbackPage : 1;
 
-  for (final paginator in document.querySelectorAll('.paginator')) {
+  for (final paginator in document.querySelectorAll(
+    '.paginator, .block-pagination .page',
+  )) {
     for (final current in paginator.querySelectorAll('.thispage')) {
       final page = int.tryParse(cleanHtmlText(current.text));
       if (page != null && page > maxPage) {
@@ -2701,7 +2727,8 @@ bool _hasRecognizedListContainer(
   if (isSearchPage &&
       (document.querySelector('form[action*="/search"]') != null ||
           document.querySelector('.search_box') != null ||
-          document.querySelector('.result_msg') != null)) {
+          document.querySelector('.result_msg, .imgBox #classify_container') !=
+              null)) {
     return true;
   }
   return false;
@@ -3224,7 +3251,9 @@ Map<int, String> _parseSearchPaginatorCursors(
   required Uri baseUri,
 }) {
   final cursors = <int, String>{};
-  for (final paginator in document.querySelectorAll('.paginator')) {
+  for (final paginator in document.querySelectorAll(
+    '.paginator, .block-pagination .page',
+  )) {
     for (final anchor in paginator.querySelectorAll('a[href]')) {
       final resolved = resolveSameOriginHref(
         anchor.attributes['href'],
@@ -3408,10 +3437,16 @@ int? _parsePositivePageCount(String rawDigits) {
   return value;
 }
 
+List<dom.Element> _listMetadata(dom.Element item) => item.querySelectorAll(
+  item.classes.contains('gallary_item')
+      ? '.info_col'
+      : 'span.info, .itemTxt .txtItme',
+);
+
 int? _extractListPageCount(dom.Element item) {
   int? resolved;
   var matched = 0;
-  for (final infoCol in item.querySelectorAll('.info_col')) {
+  for (final infoCol in _listMetadata(item)) {
     if (_isIgnoredListedDateAncestor(infoCol, item)) {
       continue;
     }
@@ -3481,7 +3516,7 @@ int? _extractFavoriteCountFromLabels(List<String> labels) {
 DateTime? _extractListedDate(dom.Element item) {
   DateTime? resolved;
   var matched = 0;
-  for (final infoCol in item.querySelectorAll('.info_col')) {
+  for (final infoCol in _listMetadata(item)) {
     if (_isIgnoredListedDateAncestor(infoCol, item)) {
       continue;
     }
@@ -3525,7 +3560,9 @@ int _resolveTagListCurrentPage(
   int? markerPage;
   var hasConflictingMarkers = false;
 
-  for (final paginator in document.querySelectorAll('.paginator')) {
+  for (final paginator in document.querySelectorAll(
+    '.paginator, .block-pagination .page',
+  )) {
     for (final current in paginator.querySelectorAll('.thispage')) {
       if (isInsideBlockedAdNode(current)) {
         continue;

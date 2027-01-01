@@ -17,9 +17,10 @@ class ContentLoading extends StatelessWidget {
         final height = hasBoundedHeight ? constraints.maxHeight : 120.0;
         final rawMin = width < height ? width : height;
         final min = rawMin.isFinite && rawMin > 0 ? rawMin : 120.0;
-        final indicatorSize = (min / 2).clamp(24.0, 120.0).toDouble();
-        final gap = (min / 10).clamp(8.0, 24.0).toDouble();
-        final fontSize = (min / 15).clamp(12.0, 18.0).toDouble();
+        final indicatorSize = (min / 2).clamp(24.0, 36.0).toDouble();
+        final strokeWidth = (indicatorSize / 10).clamp(2.4, 3.2).toDouble();
+        final gap = (min / 10).clamp(8.0, 16.0).toDouble();
+        final fontSize = (min / 15).clamp(12.0, 16.0).toDouble();
         final theme = Theme.of(context);
         final colorScheme = theme.colorScheme;
         final content = Column(
@@ -31,6 +32,7 @@ class ContentLoading extends StatelessWidget {
               width: indicatorSize,
               height: indicatorSize,
               child: CircularProgressIndicator(
+                strokeWidth: strokeWidth,
                 color: colorScheme.secondary,
                 backgroundColor: colorScheme.onSurface.withValues(alpha: 0.14),
               ),

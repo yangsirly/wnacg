@@ -9,10 +9,16 @@ import 'package:sqflite/sqflite.dart' show Database;
 import '../basic/entities.dart';
 import 'download_storage.dart'
     show
-        approvedDownloadsDirPaths,
+        ResolvedDownloadsStorageBounds,
+        hasDisallowedDownloadPathChars,
+        hasDownloadPathTraversalSegment,
+        isDownloadCandidatePathWithinBounds,
         isDownloadPathOnUnavailableVolume,
-        registerDownloadStorageRootChangeListener;
-import 'downloads.dart' show downloadStatusSuccess, downloadsDirName;
+        isResolvedDownloadPathWithinApprovedRoots,
+        normalizeDownloadCandidatePath,
+        registerDownloadStorageRootChangeListener,
+        resolveDownloadsStorageBounds;
+import 'downloads.dart' show downloadStatusSuccess;
 import 'storage.dart';
 
 /// Private URI scheme used exclusively for locally downloaded comic assets.
@@ -27,35 +33,17 @@ final RegExp _coverUriPattern = RegExp(
 final RegExp _pageUriPattern = RegExp(
   r'^wnacg-download://page/(0|[1-9][0-9]*)/(0|[1-9][0-9]*)$',
 );
-final RegExp _controlCharsPattern = RegExp(r'[\x00-\x1F\x7F]');
-final RegExp _pathSplitPattern = RegExp(r'[/\\]');
 
 const int _headerProbeInitialBytes = 4096;
 const int _headerProbeMaxBytes = 64 * 1024;
 
-class _ValidatedDownloadsRootEntry {
-  final String rawDownloadsDir;
-  final String resolvedDownloadsDir;
-
-  const _ValidatedDownloadsRootEntry({
-    required this.rawDownloadsDir,
-    required this.resolvedDownloadsDir,
-  });
-}
-
 class _ValidatedDownloadsRoot {
   final String activeDataDirPath;
-  final String canonicalDataDir;
-  final String rawDownloadsDir;
-  final String resolvedDownloadsDir;
-  final List<_ValidatedDownloadsRootEntry> approvedRoots;
+  final ResolvedDownloadsStorageBounds bounds;
 
   const _ValidatedDownloadsRoot({
     required this.activeDataDirPath,
-    required this.canonicalDataDir,
-    required this.rawDownloadsDir,
-    required this.resolvedDownloadsDir,
-    required this.approvedRoots,
+    required this.bounds,
   });
 }
 
@@ -152,7 +140,7 @@ bool isOfflineDownloadImageUri(String url) {
 ///
 /// Returns `null` for cover URIs, remote URLs, or malformed offline URIs.
 ({int comicId, int pageIndex})? tryParseOfflineDownloadPageUri(String rawUrl) {
-  if (rawUrl.isEmpty || _controlCharsPattern.hasMatch(rawUrl)) {
+  if (hasDisallowedDownloadPathChars(rawUrl)) {
     return null;
   }
   final pageMatch = _pageUriPattern.firstMatch(rawUrl);
@@ -635,84 +623,16 @@ Future<_ValidatedDownloadsRoot> _getValidatedDownloadsRoot({
 
   _debugOfflineRootValidationCount += 1;
 
-  final rawDataDir = p.normalize(rootDir.absolute.path);
-  final canonicalDataDir = p.normalize(await rootDir.resolveSymbolicLinks());
-  final rawDownloadsDir = p.normalize(p.join(rawDataDir, downloadsDirName));
-  final canonicalDownloadsDir = p.normalize(
-    p.join(canonicalDataDir, downloadsDirName),
-  );
-
-  final approvedRoots = <_ValidatedDownloadsRootEntry>[];
-  String resolvedInternalDownloadsDir = canonicalDownloadsDir;
-
-  final downloadsDirType = await FileSystemEntity.type(
-    canonicalDownloadsDir,
-    followLinks: false,
-  );
-  if (downloadsDirType == FileSystemEntityType.directory) {
-    final resolved = p.normalize(
-      await Directory(canonicalDownloadsDir).resolveSymbolicLinks(),
-    );
-    if (!p.isWithin(canonicalDataDir, resolved)) {
-      throw OfflineDownloadImageException(
-        'Downloads directory resolves outside application storage.',
-        uri: rawUrl,
-      );
-    }
-    resolvedInternalDownloadsDir = resolved;
-    approvedRoots.add(
-      _ValidatedDownloadsRootEntry(
-        rawDownloadsDir: rawDownloadsDir,
-        resolvedDownloadsDir: resolved,
-      ),
-    );
-  }
-
-  // Also include any mounted approved external app-specific download roots.
-  for (final candidateDirPath in approvedDownloadsDirPaths(
+  final bounds = await resolveDownloadsStorageBounds(
     fallbackDataDirPath: activeDataDirPath,
-  )) {
-    final normCandidate = p.normalize(candidateDirPath);
-    if (normCandidate == rawDownloadsDir ||
-        normCandidate == canonicalDownloadsDir) {
-      continue;
-    }
-    try {
-      final parentRoot = Directory(p.dirname(normCandidate));
-      if (!await parentRoot.exists()) {
-        continue;
-      }
-      final canonicalParent = p.normalize(
-        await parentRoot.resolveSymbolicLinks(),
-      );
-      final extDownloadsDir = p.normalize(
-        p.join(canonicalParent, downloadsDirName),
-      );
-      final extType = await FileSystemEntity.type(
-        extDownloadsDir,
-        followLinks: false,
-      );
-      if (extType != FileSystemEntityType.directory) {
-        continue;
-      }
-      final resolvedExt = p.normalize(
-        await Directory(extDownloadsDir).resolveSymbolicLinks(),
-      );
-      if (!p.isWithin(canonicalParent, resolvedExt)) {
-        continue;
-      }
-      approvedRoots.add(
-        _ValidatedDownloadsRootEntry(
-          rawDownloadsDir: normCandidate,
-          resolvedDownloadsDir: resolvedExt,
-        ),
-      );
-    } catch (_) {
-      // Unmounted or inaccessible external volume; skip gracefully.
-    }
+  );
+  if (bounds.internalRootEscaped) {
+    throw OfflineDownloadImageException(
+      'Downloads directory resolves outside application storage.',
+      uri: rawUrl,
+    );
   }
-
-  if (approvedRoots.isEmpty) {
+  if (bounds.approvedRoots.isEmpty) {
     throw OfflineDownloadImageException(
       'Downloads directory is missing or is not a real directory.',
       uri: rawUrl,
@@ -721,12 +641,7 @@ Future<_ValidatedDownloadsRoot> _getValidatedDownloadsRoot({
 
   final validated = _ValidatedDownloadsRoot(
     activeDataDirPath: activeDataDirPath,
-    canonicalDataDir: canonicalDataDir,
-    rawDownloadsDir: rawDownloadsDir,
-    resolvedDownloadsDir: resolvedInternalDownloadsDir,
-    approvedRoots: List<_ValidatedDownloadsRootEntry>.unmodifiable(
-      approvedRoots,
-    ),
+    bounds: bounds,
   );
   try {
     if (dataDir.path == activeDataDirPath) {
@@ -744,14 +659,14 @@ Future<File> _validateDownloadFile({
   required String label,
 }) async {
   final trimmed = rawPath.trim();
-  if (trimmed.isEmpty || _controlCharsPattern.hasMatch(trimmed)) {
+  if (hasDisallowedDownloadPathChars(trimmed)) {
     throw OfflineDownloadImageException(
       'Offline $label has an empty or invalid path.',
       uri: rawUrl,
     );
   }
 
-  if (trimmed.split(_pathSplitPattern).any((segment) => segment == '..')) {
+  if (hasDownloadPathTraversalSegment(trimmed)) {
     throw OfflineDownloadImageException(
       'Offline $label path contains disallowed traversal segments.',
       uri: rawUrl,
@@ -766,22 +681,19 @@ Future<File> _validateDownloadFile({
   }
 
   final root = await _getValidatedDownloadsRoot(rawUrl: rawUrl);
-  final canonicalDataDir = root.canonicalDataDir;
-  final resolvedInternalDownloadsDir = root.resolvedDownloadsDir;
+  final bounds = root.bounds;
 
-  final isAbsolute = p.isAbsolute(trimmed);
-  final candidatePath = isAbsolute
-      ? p.normalize(trimmed)
-      : p.normalize(p.join(canonicalDataDir, trimmed));
+  final (:isAbsolute, :candidatePath) = normalizeDownloadCandidatePath(
+    trimmed,
+    canonicalDataDir: bounds.canonicalDataDir,
+  );
 
-  final passesPreCheck = isAbsolute
-      ? root.approvedRoots.any(
-          (entry) =>
-              p.isWithin(entry.resolvedDownloadsDir, candidatePath) ||
-              p.isWithin(entry.rawDownloadsDir, candidatePath),
-        )
-      : p.isWithin(resolvedInternalDownloadsDir, candidatePath);
-  if (!passesPreCheck) {
+  if (!isDownloadCandidatePathWithinBounds(
+    candidatePath,
+    isAbsolute: isAbsolute,
+    bounds: bounds,
+    relativeMustBeInternal: true,
+  )) {
     throw OfflineDownloadImageException(
       'Offline $label references a path outside the downloads directory.',
       uri: rawUrl,
@@ -818,10 +730,10 @@ Future<File> _validateDownloadFile({
     );
   }
 
-  final withinApprovedRoot = root.approvedRoots.any(
-    (entry) => p.isWithin(entry.resolvedDownloadsDir, canonicalFilePath),
-  );
-  if (!withinApprovedRoot) {
+  if (!isResolvedDownloadPathWithinApprovedRoots(
+    canonicalFilePath,
+    bounds.approvedRoots,
+  )) {
     throw OfflineDownloadImageException(
       'Offline $label resolves outside the downloads directory.',
       uri: rawUrl,
@@ -1133,7 +1045,7 @@ Future<({int width, int height})> _decodeDimensionsFromFile(
 }
 
 _OfflineTarget _parseOfflineUri(String rawUrl) {
-  if (rawUrl.isEmpty || _controlCharsPattern.hasMatch(rawUrl)) {
+  if (hasDisallowedDownloadPathChars(rawUrl)) {
     throw OfflineDownloadImageException(
       'Offline download image URI is empty or contains forbidden characters.',
       uri: rawUrl,

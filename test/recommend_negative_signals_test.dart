@@ -492,7 +492,7 @@ void main() {
         final tagCache = ComicTagCache(kv: kv);
 
         // Simplified '纯爱' matches already-excluded Traditional '純愛', so the
-        // save-to-preferences chip should NOT appear.
+        // save-to-preferences menu item should NOT appear.
         await tester.pumpWidget(
           MaterialApp(
             home: SearchScreen(
@@ -504,12 +504,21 @@ void main() {
         );
         await tester.pumpAndSettle();
 
+        await tester.tap(find.byKey(searchExclusionMenuButtonKey));
+        await tester.pumpAndSettle();
+
         expect(
           find.byKey(searchExclusionSaveToPreferencesChipKey),
           findsNothing,
         );
 
-        // Adding a genuinely unsaved tag causes the save chip to appear.
+        // Dismiss menu before pumping updated SearchScreen.
+        Navigator.of(
+          tester.element(find.byKey(searchExclusionManageTemplatesMenuItemKey)),
+        ).pop();
+        await tester.pumpAndSettle();
+
+        // Adding a genuinely unsaved tag causes the save menu item to appear.
         await tester.pumpWidget(
           MaterialApp(
             home: SearchScreen(
@@ -520,6 +529,9 @@ void main() {
             ),
           ),
         );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(searchExclusionMenuButtonKey));
         await tester.pumpAndSettle();
 
         expect(

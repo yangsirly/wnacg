@@ -109,9 +109,45 @@ SnackBarThemeData _buildSnackBarTheme({
 
 const _appCardTheme = CardThemeData(clipBehavior: Clip.antiAlias);
 
+ColorScheme _buildClassicColorScheme({
+  required Color seedColor,
+  required Brightness brightness,
+  required Color primary,
+  required Color onPrimary,
+  required Color secondary,
+  required Color onSecondary,
+  required Color onSurfaceVariant,
+}) {
+  final base = brightness == Brightness.dark
+      ? const ColorScheme.dark()
+      : const ColorScheme.light();
+  final seeded = ColorScheme.fromSeed(
+    seedColor: seedColor,
+    brightness: brightness,
+  );
+  return base.copyWith(
+    primary: primary,
+    onPrimary: onPrimary,
+    primaryContainer: seeded.primaryContainer,
+    onPrimaryContainer: seeded.onPrimaryContainer,
+    secondary: secondary,
+    onSecondary: onSecondary,
+    secondaryContainer: seeded.secondaryContainer,
+    onSecondaryContainer: seeded.onSecondaryContainer,
+    surfaceContainerLowest: seeded.surfaceContainerLowest,
+    surfaceContainerLow: seeded.surfaceContainerLow,
+    surfaceContainer: seeded.surfaceContainer,
+    surfaceContainerHigh: seeded.surfaceContainerHigh,
+    surfaceContainerHighest: seeded.surfaceContainerHighest,
+    onSurfaceVariant: onSurfaceVariant,
+  );
+}
+
 final _origin = ThemeData.light(useMaterial3: false).copyWith(
   cardTheme: _appCardTheme,
-  colorScheme: ColorScheme.light(
+  colorScheme: _buildClassicColorScheme(
+    seedColor: Colors.blue.shade700,
+    brightness: Brightness.light,
     primary: Colors.blue.shade700,
     onPrimary: Colors.white,
     secondary: Colors.blue.shade700,
@@ -129,7 +165,9 @@ final _origin = ThemeData.light(useMaterial3: false).copyWith(
 final _pink = ThemeData.light(useMaterial3: false).copyWith(
   brightness: Brightness.light,
   cardTheme: _appCardTheme,
-  colorScheme: ColorScheme.light(
+  colorScheme: _buildClassicColorScheme(
+    seedColor: Colors.pink.shade700,
+    brightness: Brightness.light,
     primary: Colors.pink.shade700,
     onPrimary: Colors.white,
     secondary: Colors.pink.shade700,
@@ -173,7 +211,9 @@ final _pink = ThemeData.light(useMaterial3: false).copyWith(
 final _dark = ThemeData.dark(useMaterial3: false).copyWith(
   brightness: Brightness.dark,
   cardTheme: _appCardTheme,
-  colorScheme: ColorScheme.dark(
+  colorScheme: _buildClassicColorScheme(
+    seedColor: Colors.pink.shade200,
+    brightness: Brightness.dark,
     primary: Colors.pink.shade200,
     onPrimary: const Color(0xFF1F1F1F),
     secondary: Colors.pink.shade200,
@@ -383,7 +423,8 @@ ThemeData? _applyAppearance(ThemeData? base) {
       seedColor: accent,
       brightness: base.brightness,
     );
-    final isChromaticPreset = identical(base, _origin) || identical(base, _pink);
+    final isChromaticPreset =
+        identical(base, _origin) || identical(base, _pink);
     final onPrimaryIsLight =
         ThemeData.estimateBrightnessForColor(seeded.onPrimary) ==
         Brightness.light;
@@ -445,9 +486,14 @@ ThemeData? _applyAppearance(ThemeData? base) {
       scaffoldBackgroundColor: Colors.black,
       canvasColor: Colors.black,
       cardColor: Colors.black,
-      // ignore: deprecated_member_use
-      dialogBackgroundColor: Colors.black,
-      colorScheme: resolved.colorScheme.copyWith(surface: Colors.black),
+      colorScheme: resolved.colorScheme.copyWith(
+        surface: Colors.black,
+        surfaceContainerLowest: Colors.black,
+        surfaceContainerLow: Colors.black,
+        surfaceContainer: const Color(0xFF050505),
+        surfaceContainerHigh: const Color(0xFF0A0A0A),
+        surfaceContainerHighest: const Color(0xFF101010),
+      ),
       appBarTheme: resolved.appBarTheme.copyWith(backgroundColor: Colors.black),
       bottomNavigationBarTheme: resolved.bottomNavigationBarTheme.copyWith(
         backgroundColor: Colors.black,

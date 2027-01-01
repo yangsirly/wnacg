@@ -85,6 +85,9 @@ class CloudSyncController extends CloudSyncScreenModel {
   bool enabled = false;
 
   @override
+  bool get hasLocalKey => _dataKey != null;
+
+  @override
   bool busy = false;
 
   @override
@@ -912,6 +915,7 @@ class CloudSyncController extends CloudSyncScreenModel {
           if (pushBuckets.isNotEmpty) {
             try {
               await _pushBucketsBatch(
+                snapshot: snapshot,
                 bucketNames: pushBuckets,
                 documents: workingDocs,
                 exportErrors: exported.bucketErrors,
@@ -1109,6 +1113,7 @@ class CloudSyncController extends CloudSyncScreenModel {
                     .toList(growable: false);
           if (pushBuckets.isNotEmpty) {
             await _pushBucketsBatch(
+              snapshot: snapshot,
               bucketNames: pushBuckets,
               documents: workingDocs,
               exportErrors: exported.bucketErrors,
@@ -1354,6 +1359,7 @@ class CloudSyncController extends CloudSyncScreenModel {
   }
 
   Future<void> _pushBucketsBatch({
+    required CloudSyncLocalSnapshot snapshot,
     required List<String> bucketNames,
     required Map<String, Map<String, Object?>> documents,
     required Map<String, String> exportErrors,
@@ -1389,7 +1395,13 @@ class CloudSyncController extends CloudSyncScreenModel {
       final rawDoc = documents[name] ?? <String, Object?>{};
       final rev = _revs[name] ?? 0;
       final isEmpty = cloudSyncBucketIsEmpty(name, rawDoc);
-      if (isEmpty && rev <= 0) {
+      // A scope that has never written preferences has no deletion intent.
+      // Explicit clearAndDisable writes the key with an empty string.
+      final missingRecommend =
+          (name == 'recommend' || name == 'recommend_folder') &&
+          !snapshot.properties.containsKey(cloudSyncRecommendKey) &&
+          rawDoc['cleared'] != true;
+      if (isEmpty && (rev <= 0 || missingRecommend)) {
         _clearedAt.remove(name);
         _errors.remove(name);
         if (reportScheduler) {
@@ -1769,7 +1781,14 @@ class CloudSyncController extends CloudSyncScreenModel {
         continue;
       }
       final localRev = _revs[name] ?? 0;
-      if (remoteBucket.rev > localRev) {
+      // A saved revision alone is not proof the local preferences survived.
+      // Never reinterpret an explicitly empty property as missing.
+      final recoverMissing =
+          name == 'recommend' &&
+          remoteBucket.rev == localRev &&
+          !snapshot.properties.containsKey(cloudSyncRecommendKey) &&
+          cloudSyncBucketIsEmpty(name, documents[name]);
+      if (remoteBucket.rev > localRev || recoverMissing) {
         openBucketSet.add(name);
       }
     }
@@ -1917,6 +1936,7 @@ class CloudSyncController extends CloudSyncScreenModel {
     final pushBackCandidates = applied.nonEmptyLocalBuckets;
     if (pushBackCandidates.isNotEmpty) {
       await _pushBucketsBatch(
+        snapshot: snapshot,
         bucketNames: pushBackCandidates,
         documents: pulledMerged,
         exportErrors: const <String, String>{},
@@ -2018,6 +2038,7 @@ class CloudSyncController extends CloudSyncScreenModel {
         final uploadCandidates = applied.nonEmptyLocalBuckets;
         if (uploadMerged && uploadCandidates.isNotEmpty) {
           await _pushBucketsBatch(
+            snapshot: snapshot,
             bucketNames: uploadCandidates,
             documents: merged,
             exportErrors: const <String, String>{},
@@ -2336,6 +2357,18 @@ class CloudSyncController extends CloudSyncScreenModel {
       viewLogCleanNotice: viewLogCleanNotice,
     );
     if (materialized.properties.isNotEmpty) {
+      // A slow pull must not clear votes written after its original snapshot.
+      if (materialized.properties[cloudSyncRecommendKey] == '') {
+        final latest = await local.read(buckets: const {'recommend'});
+        for (final key in const [
+          cloudSyncRecommendKey,
+          cloudSyncRecommendTombstonesKey,
+        ]) {
+          if (latest.properties[key] != current.properties[key]) {
+            throw const CloudSyncBucketException('同步期间阅读偏好已变化，请重新同步');
+          }
+        }
+      }
       if (_sessionEpoch != expectedEpoch) {
         return null;
       }

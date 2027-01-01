@@ -564,5 +564,278 @@ void main() {
       expect(loadedB, hasLength(1));
       expect(storeB.decodeCallCountForTest, 1);
     });
+
+    test(
+      'revisionListenable increments on mutations and ignores read-only/no-op calls',
+      () async {
+        final observed = <int>[];
+        void listener() => observed.add(store.revisionListenable.value);
+        store.revisionListenable.addListener(listener);
+        addTearDown(() => store.revisionListenable.removeListener(listener));
+
+        expect(store.revision, 0);
+        await store.load();
+        expect(store.revision, 0);
+        expect(observed, isEmpty);
+
+        final created = await store.createEmptyList('清单 A');
+        expect(store.revision, 1);
+
+        final added = await store.addWorkToList(
+          created.id,
+          ReadingListWorkEntry(id: 101, title: '作品 101'),
+        );
+        expect(store.revision, 2);
+
+        // No-op rename with same name does not increment.
+        await store.renameList(created.id, '清单 A');
+        expect(store.revision, 2);
+
+        await store.renameList(created.id, '清单 A2');
+        expect(store.revision, 3);
+
+        final second = await store.save([work(202, '作品 202')], name: '清单 B');
+        expect(store.revision, 4);
+
+        // No-op re-save of identical works with no rename does not increment.
+        await store.save([work(202, '作品 202')]);
+        expect(store.revision, 4);
+
+        await store.reorderLists(<String>[second.id, created.id]);
+        expect(store.revision, 5);
+
+        await store.addWorkToList(
+          created.id,
+          ReadingListWorkEntry(id: 102, title: '作品 102'),
+        );
+        expect(store.revision, 6);
+
+        await store.reorderWorks(created.id, <String>['102', '101']);
+        expect(store.revision, 7);
+
+        final removed = await store.removeWork(created.id, 101);
+        expect(removed, isNotNull);
+        expect(store.revision, 8);
+
+        // Removing a missing work is a no-op.
+        expect(await store.removeWork(created.id, 999999), isNull);
+        expect(store.revision, 8);
+
+        await store.restoreWork(created.id, removed!.removed);
+        expect(store.revision, 9);
+
+        await store.saveEntries(<ReadingListWorkEntry>[
+          ReadingListWorkEntry(id: 303, title: '推荐作品'),
+        ], name: '推荐保存');
+        expect(store.revision, 10);
+
+        await store.remove(second.id);
+        expect(store.revision, 11);
+
+        // Removing a missing list is a no-op.
+        await store.remove('nonexistent_id');
+        expect(store.revision, 11);
+
+        expect(observed, <int>[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        expect(added.list.works, hasLength(1));
+      },
+    );
+  });
+
+  group('helper extraction invariants: metadata, reorder, and total cap', () {
+    test(
+      'metadata write errors propagate strictly in removeWork, restoreWork, and reorderWorks but are captured softly in saveEntries and addWorkToList',
+      () async {
+        Object? metaWriteFailure;
+        final failingMetaStore = ReadingListStore(
+          read: (key) async => kv[key],
+          write: (key, value) async {
+            if (key == ReadingListStore.metaStorageKey &&
+                metaWriteFailure != null) {
+              throw metaWriteFailure;
+            }
+            kv[key] = value;
+          },
+        );
+
+        final seeded = await failingMetaStore.saveEntries([
+          ReadingListWorkEntry(id: 1, title: 'W1', savedAtMs: 100),
+          ReadingListWorkEntry(id: 2, title: 'W2', savedAtMs: 200),
+        ], name: 'MetaList');
+        expect(seeded.metaPersisted, isTrue);
+        expect(seeded.metaError, isNull);
+
+        // Soft capture with generic error in saveEntries and addWorkToList.
+        metaWriteFailure = StateError('disk full');
+        final softSave = await failingMetaStore.saveEntries([
+          ReadingListWorkEntry(id: 3, title: 'W3', savedAtMs: 300),
+        ], name: 'MetaList');
+        expect(softSave.metaPersisted, isFalse);
+        expect(softSave.metaError, '元数据保存失败');
+        expect(softSave.list.works.map((w) => w.id), [1, 2, 3]);
+
+        // Soft capture with FormatException preserves message in addWorkToList.
+        metaWriteFailure = const FormatException('自定义元数据错误');
+        final softAdd = await failingMetaStore.addWorkToList(
+          seeded.list.id,
+          ReadingListWorkEntry(id: 4, title: 'W4', savedAtMs: 400),
+        );
+        expect(softAdd.metaPersisted, isFalse);
+        expect(softAdd.metaError, '自定义元数据错误');
+        expect(softAdd.list.works.map((w) => w.id), [1, 2, 3, 4]);
+
+        // Strict propagation in removeWork, restoreWork, and reorderWorks.
+        metaWriteFailure = StateError('meta write boom');
+        await expectLater(
+          failingMetaStore.removeWork(seeded.list.id, 4),
+          throwsA(isA<StateError>()),
+        );
+        await expectLater(
+          failingMetaStore.restoreWork(
+            seeded.list.id,
+            ReadingListWorkEntry(id: 4, title: 'W4', savedAtMs: 400),
+          ),
+          throwsA(isA<StateError>()),
+        );
+        await expectLater(
+          failingMetaStore.reorderWorks(seeded.list.id, ['4', '3', '2', '1']),
+          throwsA(isA<StateError>()),
+        );
+      },
+    );
+
+    test(
+      'corrupted metadata is never overwritten across all list mutation methods',
+      () async {
+        final seeded = await store.saveEntries([
+          ReadingListWorkEntry(id: 10, title: 'A', savedAtMs: 1),
+          ReadingListWorkEntry(id: 20, title: 'B', savedAtMs: 2),
+        ], name: 'CorruptMetaList');
+        const corruptMeta = '{broken-meta';
+        kv[ReadingListStore.metaStorageKey] = corruptMeta;
+
+        final fresh = buildStore();
+        final afterSave = await fresh.saveEntries([
+          ReadingListWorkEntry(id: 30, title: 'C', savedAtMs: 3),
+        ], name: 'CorruptMetaList');
+        expect(afterSave.metaPersisted, isFalse);
+        expect(afterSave.metaError, isNotNull);
+        expect(kv[ReadingListStore.metaStorageKey], corruptMeta);
+
+        final afterAdd = await fresh.addWorkToList(
+          seeded.list.id,
+          ReadingListWorkEntry(id: 40, title: 'D', savedAtMs: 4),
+        );
+        expect(afterAdd.metaPersisted, isFalse);
+        expect(afterAdd.metaError, isNotNull);
+        expect(kv[ReadingListStore.metaStorageKey], corruptMeta);
+
+        final removed = await fresh.removeWork(seeded.list.id, 40);
+        expect(removed, isNotNull);
+        expect(kv[ReadingListStore.metaStorageKey], corruptMeta);
+
+        await fresh.restoreWork(seeded.list.id, removed!.removed);
+        expect(kv[ReadingListStore.metaStorageKey], corruptMeta);
+
+        await fresh.reorderWorks(seeded.list.id, ['40', '30', '20', '10']);
+        expect(kv[ReadingListStore.metaStorageKey], corruptMeta);
+      },
+    );
+
+    test(
+      'reorderWorks rejects invalid permutations with expected error message',
+      () async {
+        final saved = await store.save([
+          work(1, 'A'),
+          work(2, 'B'),
+          work(3, 'C'),
+        ], name: 'ReorderTarget');
+
+        final invalidOrder = isA<FormatException>().having(
+          (e) => e.message,
+          'message',
+          '作品顺序无效',
+        );
+
+        await expectLater(
+          store.reorderWorks(saved.id, ['1', '2']),
+          throwsA(invalidOrder),
+        );
+        await expectLater(
+          store.reorderWorks(saved.id, ['1', '1', '2']),
+          throwsA(invalidOrder),
+        );
+        await expectLater(
+          store.reorderWorks(saved.id, ['1', '2', '999']),
+          throwsA(invalidOrder),
+        );
+      },
+    );
+
+    test(
+      'maxTotalWorks cap is enforced across save, saveEntries, and addWorkToList',
+      () async {
+        // Seed exactly maxTotalWorks across 50 lists of 200 works (maxSharedWorks).
+        final listCount = ReadingListStore.maxTotalWorks ~/ maxSharedWorks;
+        final listsJson = <Map<String, String>>[];
+        for (var listIdx = 0; listIdx < listCount; listIdx++) {
+          final baseId = listIdx * maxSharedWorks + 1;
+          final works = <SharedWork>[
+            for (var i = 0; i < maxSharedWorks; i++)
+              SharedWork(id: baseId + i, title: 'a'),
+          ];
+          listsJson.add(<String, String>{
+            'id': 'cap_$listIdx',
+            'name': 'Cap $listIdx',
+            'works': encodeReadingList(works),
+          });
+        }
+        kv[ReadingListStore.storageKey] = jsonEncode(<String, Object>{
+          'v': 1,
+          'lists': listsJson,
+        });
+
+        final capError = isA<FormatException>().having(
+          (e) => e.message,
+          'message',
+          '保存的阅读列表内容已达上限',
+        );
+
+        // save: adding a new list with 1 work exceeds maxTotalWorks.
+        await expectLater(
+          store.save([work(999999, 'Overflow')], name: 'NewList'),
+          throwsA(capError),
+        );
+
+        // saveEntries: adding a new list exceeds maxTotalWorks.
+        await expectLater(
+          store.saveEntries([
+            ReadingListWorkEntry(id: 999999, title: 'Overflow'),
+          ], name: 'NewEntriesList'),
+          throwsA(capError),
+        );
+
+        // saveEntries: merging duplicate into an existing list excludes that
+        // list's own count and succeeds at the exact cap.
+        final mergedAtCap = await store.saveEntries([
+          ReadingListWorkEntry(id: 1, title: 'Updated'),
+        ], name: 'Cap 0');
+        expect(mergedAtCap.duplicateCount, 1);
+        expect(mergedAtCap.addedCount, 0);
+
+        // addWorkToList: remove one work from Cap 0 (now at 9999), add a new
+        // list with 1 work (back to 10000), then adding to Cap 0 fails the cap
+        // before hitting per-list maxSharedWorks.
+        await store.removeWork('cap_0', 1);
+        await store.save([work(888888, 'Filler')], name: 'Filler');
+        await expectLater(
+          store.addWorkToList(
+            'cap_0',
+            ReadingListWorkEntry(id: 777777, title: 'TooMany'),
+          ),
+          throwsA(capError),
+        );
+      },
+    );
   });
 }

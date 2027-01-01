@@ -159,7 +159,154 @@ void main() {
         expect(darkAccentSheet.colorScheme.primary, Colors.white);
       },
     );
+
+    test(
+      'honors pureBlackDarkMode with pure black surfaces, OLED container tiers, and outlined chips',
+      () {
+        final pureBlackBase = _monochromeLightTheme().copyWith(
+          extensions: const <ThemeExtension<dynamic>>[
+            AppAppearanceTheme(pureBlackDarkMode: true),
+          ],
+        );
+        final sheet = buildReaderDarkSheetTheme(pureBlackBase);
+        expect(sheet.brightness, Brightness.dark);
+        expect(sheet.useMaterial3, isFalse);
+        expect(sheet.colorScheme.surface, Colors.black);
+        expect(sheet.colorScheme.surfaceContainerLowest, Colors.black);
+        expect(sheet.colorScheme.surfaceContainerLow, Colors.black);
+        expect(
+          sheet.colorScheme.surfaceContainer.computeLuminance(),
+          lessThan(0.01),
+        );
+        expect(
+          sheet.colorScheme.surfaceContainerHigh.computeLuminance(),
+          lessThan(0.01),
+        );
+        expect(
+          sheet.colorScheme.surfaceContainerHighest.computeLuminance(),
+          lessThan(0.01),
+        );
+        expect(sheet.canvasColor, Colors.black);
+        expect(sheet.cardColor, Colors.black);
+        expect(sheet.chipTheme.backgroundColor, Colors.black);
+        expect(sheet.chipTheme.side?.color.a, greaterThan(0));
+
+        // Bright custom accent is preserved alongside pureBlackDarkMode.
+        const brightPink = Color(0xFFF48FB1);
+        final accentedPureBlackBase = _monochromeLightTheme().copyWith(
+          colorScheme: _monochromeLightTheme().colorScheme.copyWith(
+            primary: brightPink,
+          ),
+          extensions: const <ThemeExtension<dynamic>>[
+            AppAppearanceTheme(
+              accentColor: brightPink,
+              pureBlackDarkMode: true,
+            ),
+          ],
+        );
+        final accentedSheet = buildReaderDarkSheetTheme(accentedPureBlackBase);
+        expect(accentedSheet.colorScheme.primary, brightPink);
+        expect(accentedSheet.colorScheme.surface, Colors.black);
+        expect(accentedSheet.chipTheme.backgroundColor, Colors.black);
+        expect(accentedSheet.chipTheme.selectedColor, brightPink);
+      },
+    );
   });
+
+  group(
+    'ReaderDarkSheetChrome and ReaderTapZoneMiniPreview pureBlackDarkMode',
+    () {
+      testWidgets(
+        'switches sheet surface, hairline border, and tap-zone preview background to pure black when pureBlackDarkMode is enabled',
+        (tester) async {
+          const previewKey = ValueKey<String>('pure_black_tap_zone_preview');
+
+          Future<void> pumpSheet({required bool pureBlack}) async {
+            final theme = _monochromeLightTheme().copyWith(
+              extensions: <ThemeExtension<dynamic>>[
+                AppAppearanceTheme(pureBlackDarkMode: pureBlack),
+              ],
+            );
+            await tester.pumpWidget(
+              MaterialApp(
+                theme: theme,
+                home: const Scaffold(
+                  body: ReaderDarkSheetChrome(
+                    child: Padding(
+                      padding: EdgeInsets.all(16),
+                      child: ReaderTapZoneMiniPreview(
+                        key: previewKey,
+                        preset: ReaderTapZonePreset.lShaped,
+                        invert: ReaderTapZoneInvert.none,
+                        direction: ReaderDirection.leftToRight,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+          }
+
+          await pumpSheet(pureBlack: false);
+          final defaultMaterial = tester.widget<Material>(
+            find
+                .descendant(
+                  of: find.byType(ReaderDarkSheetChrome),
+                  matching: find.byType(Material),
+                )
+                .first,
+          );
+          expect(defaultMaterial.color, kReaderDarkSheetSurfaceColor);
+          expect(
+            (defaultMaterial.shape as RoundedRectangleBorder).side,
+            BorderSide.none,
+          );
+          final defaultPreviewBox = tester.widget<Container>(
+            find
+                .descendant(
+                  of: find.byKey(previewKey),
+                  matching: find.byType(Container),
+                )
+                .first,
+          );
+          expect(
+            (defaultPreviewBox.decoration as BoxDecoration).color,
+            const Color(0xFF141416),
+          );
+
+          await pumpSheet(pureBlack: true);
+          final pureBlackMaterial = tester.widget<Material>(
+            find
+                .descendant(
+                  of: find.byType(ReaderDarkSheetChrome),
+                  matching: find.byType(Material),
+                )
+                .first,
+          );
+          expect(pureBlackMaterial.color, kReaderPureBlackSheetSurfaceColor);
+          expect(pureBlackMaterial.color, Colors.black);
+          final pureBlackShape =
+              pureBlackMaterial.shape as RoundedRectangleBorder;
+          expect(pureBlackShape.side.width, greaterThan(0));
+          expect(pureBlackShape.side.color.a, greaterThan(0));
+
+          final pureBlackPreviewBox = tester.widget<Container>(
+            find
+                .descendant(
+                  of: find.byKey(previewKey),
+                  matching: find.byType(Container),
+                )
+                .first,
+          );
+          expect(
+            (pureBlackPreviewBox.decoration as BoxDecoration).color,
+            Colors.black,
+          );
+        },
+      );
+    },
+  );
 
   group('_AiReaderPanel shared dark-sheet chrome under default light theme', () {
     testWidgets(

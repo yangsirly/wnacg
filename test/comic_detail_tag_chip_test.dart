@@ -39,7 +39,9 @@ class _Clipboard {
       case 'Clipboard.getData':
         return {'text': contents};
       default:
-        throw MissingPluginException('Unexpected platform call: ${call.method}');
+        throw MissingPluginException(
+          'Unexpected platform call: ${call.method}',
+        );
     }
   }
 
@@ -206,4 +208,49 @@ void main() {
     expect(find.byType(SnackBar), findsNothing);
     expect(fixture.searches, isEmpty);
   });
+
+  testWidgets(
+    'long-press action sheet shows clear scope subtitles for all three exclusion actions',
+    (tester) async {
+      final excluded = <String>[];
+      final templated = <String>[];
+      final preferred = <String>[];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: ComicDetailTagChip(
+                key: _tagKey,
+                tag: _rawTag,
+                label: _label,
+                onSearch: (_) {},
+                onExcludeTag: excluded.add,
+                onAddToExclusionTemplate: templated.add,
+                onExcludeInPreferences: preferred.add,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.longPress(find.byKey(_tagKey));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(comicDetailTagSheetKey), findsOneWidget);
+      expect(find.byKey(comicDetailTagSheetExcludeKey), findsOneWidget);
+      expect(find.text('仅在本次搜索结果中排除'), findsOneWidget);
+      expect(find.byKey(comicDetailTagSheetAddTemplateKey), findsOneWidget);
+      expect(find.text('保存到本地快捷模板，供搜索时复用'), findsOneWidget);
+      expect(
+        find.byKey(comicDetailTagSheetExcludeRecommendKey),
+        findsOneWidget,
+      );
+      expect(find.text('全局隐藏，自动生效于发现与搜索列表'), findsOneWidget);
+
+      await tester.tap(find.byKey(comicDetailTagSheetExcludeKey));
+      await tester.pumpAndSettle();
+      expect(excluded, [_rawTag]);
+    },
+  );
 }

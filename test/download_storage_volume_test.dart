@@ -488,7 +488,7 @@ void main() {
     );
 
     testWidgets(
-      'shows tile with 2+ volumes, opens volume picker sheet, pauses downloads, and switches with Keep existing',
+      'shows tile with 2+ volumes, opens volume picker sheet, defers download pause until Keep confirmation',
       (tester) async {
         late Directory internalBase;
         late Directory sdRoot;
@@ -558,8 +558,10 @@ void main() {
         });
         await tester.pumpAndSettle();
 
-        expect(pausedCalled, isTrue);
+        expect(pausedCalled, isFalse);
         expect(find.byKey(downloadStorageSwitchDialogKey), findsOneWidget);
+        expect(find.textContaining('确认后将暂停当前进行中的下载任务'), findsOneWidget);
+        expect(find.textContaining('当前进行中的下载任务已暂停'), findsNothing);
         expect(find.byKey(downloadStorageKeepButtonKey), findsOneWidget);
         expect(find.byKey(downloadStorageMoveButtonKey), findsOneWidget);
 
@@ -572,6 +574,166 @@ void main() {
         }
         await tester.pumpAndSettle();
 
+        expect(pausedCalled, isTrue);
+        expect(configuredExternalDownloadRoot, p.normalize(sdRoot.path));
+        // Drain defaultToast timer.
+        await tester.pump(const Duration(seconds: 5));
+      },
+    );
+
+    testWidgets(
+      'canceling storage switch confirmation dialog does not pause downloads or change active volume',
+      (tester) async {
+        late Directory internalBase;
+        late Directory sdRoot;
+        await tester.runAsync<void>(() async {
+          internalBase = await createTempDir('ui_cancel_internal_');
+          sdRoot = await createTempDir('ui_cancel_sd_');
+          await storage.initStorage(root: internalBase.path);
+          setDownloadStorageVolumesProviderForTest(
+            () async => <Map<String, dynamic>>[
+              <String, dynamic>{
+                'path': storage.dataDir.path,
+                'label': '内部存储',
+                'totalBytes': 64 * 1024 * 1024 * 1024,
+                'availableBytes': 20 * 1024 * 1024 * 1024,
+                'writable': true,
+                'isInternal': true,
+                'isRemovable': false,
+              },
+              <String, dynamic>{
+                'path': sdRoot.path,
+                'label': 'SD 卡',
+                'totalBytes': 128 * 1024 * 1024 * 1024,
+                'availableBytes': 80 * 1024 * 1024 * 1024,
+                'writable': true,
+                'isInternal': false,
+                'isRemovable': true,
+              },
+            ],
+          );
+          await initDownloadStorageLocation();
+        });
+
+        var pausedCalled = false;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: downloadStorageLocationSetting(
+                loadVolumeDownloadsSize: (_) async => 1024 * 1024,
+                onPauseDownloads: () async {
+                  pausedCalled = true;
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.runAsync<void>(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        });
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(downloadStorageLocationTileKey));
+        await tester.runAsync<void>(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        });
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(downloadStorageVolumeCardKey(sdRoot.path)));
+        await tester.runAsync<void>(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        });
+        await tester.pumpAndSettle();
+
+        expect(pausedCalled, isFalse);
+        expect(find.byKey(downloadStorageSwitchDialogKey), findsOneWidget);
+
+        await tester.tap(find.text('取消'));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(downloadStorageSwitchDialogKey), findsNothing);
+        expect(pausedCalled, isFalse);
+        expect(configuredExternalDownloadRoot, isNull);
+      },
+    );
+
+    testWidgets(
+      'confirming Move pauses downloads after confirmation and switches active volume',
+      (tester) async {
+        late Directory internalBase;
+        late Directory sdRoot;
+        await tester.runAsync<void>(() async {
+          internalBase = await createTempDir('ui_move_internal_');
+          sdRoot = await createTempDir('ui_move_sd_');
+          await storage.initStorage(root: internalBase.path);
+          setDownloadStorageVolumesProviderForTest(
+            () async => <Map<String, dynamic>>[
+              <String, dynamic>{
+                'path': storage.dataDir.path,
+                'label': '内部存储',
+                'totalBytes': 64 * 1024 * 1024 * 1024,
+                'availableBytes': 20 * 1024 * 1024 * 1024,
+                'writable': true,
+                'isInternal': true,
+                'isRemovable': false,
+              },
+              <String, dynamic>{
+                'path': sdRoot.path,
+                'label': 'SD 卡',
+                'totalBytes': 128 * 1024 * 1024 * 1024,
+                'availableBytes': 80 * 1024 * 1024 * 1024,
+                'writable': true,
+                'isInternal': false,
+                'isRemovable': true,
+              },
+            ],
+          );
+          await initDownloadStorageLocation();
+        });
+
+        var pausedCalled = false;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: downloadStorageLocationSetting(
+                loadVolumeDownloadsSize: (_) async => 1024 * 1024,
+                onPauseDownloads: () async {
+                  pausedCalled = true;
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.runAsync<void>(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        });
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(downloadStorageLocationTileKey));
+        await tester.runAsync<void>(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        });
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(downloadStorageVolumeCardKey(sdRoot.path)));
+        await tester.runAsync<void>(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+        });
+        await tester.pumpAndSettle();
+
+        expect(pausedCalled, isFalse);
+        expect(find.byKey(downloadStorageSwitchDialogKey), findsOneWidget);
+
+        await tester.tap(find.byKey(downloadStorageMoveButtonKey));
+        for (var i = 0; i < 40 && configuredExternalDownloadRoot == null; i++) {
+          await tester.pump();
+          await tester.runAsync<void>(
+            () => Future<void>.delayed(const Duration(milliseconds: 20)),
+          );
+        }
+        await tester.pumpAndSettle();
+
+        expect(pausedCalled, isTrue);
         expect(configuredExternalDownloadRoot, p.normalize(sdRoot.path));
         // Drain defaultToast timer.
         await tester.pump(const Duration(seconds: 5));
@@ -618,6 +780,329 @@ void main() {
 
         expect(find.text('存储卷不可用'), findsOneWidget);
         expect(find.textContaining('SD 卡'), findsOneWidget);
+      },
+    );
+  });
+
+  group('Shared storage root and path validation', () {
+    test(
+      'internal symlink escape is rejected by resolveDownloadsStorageBounds, downloads integrity, and offline resolver',
+      () async {
+        final internalBase = await createTempDir('symlink_internal_');
+        final outsideDir = await createTempDir('symlink_outside_');
+        await storage.initStorage(root: internalBase.path);
+
+        final outsideComicPages = Directory(
+          p.join(outsideDir.path, '701', 'pages'),
+        )..createSync(recursive: true);
+        final outsideCover = File(p.join(outsideDir.path, '701', 'cover.png'))
+          ..writeAsBytesSync(_validPngBytes, flush: true);
+        final outsidePage = File(p.join(outsideComicPages.path, '000001.png'))
+          ..writeAsBytesSync(_validPngBytes, flush: true);
+
+        final internalDownloads = Directory(
+          p.join(storage.dataDir.path, downloads.downloadsDirName),
+        );
+        if (await internalDownloads.exists()) {
+          await internalDownloads.delete(recursive: true);
+        }
+        await Link(internalDownloads.path).create(outsideDir.path);
+        offline.clearOfflineDownloadsRootCache();
+
+        final bounds = await resolveDownloadsStorageBounds();
+        expect(bounds.approvedRoots, isEmpty);
+
+        final now = DateTime.now().millisecondsSinceEpoch;
+        await storage.db.insert('downloads', <String, Object?>{
+          'id': 701,
+          'title': 'Symlink Escape Comic',
+          'cover': 'https://example.com/701/cover.png',
+          'cover_download': 1,
+          'cover_path': p.join(internalDownloads.path, '701', 'cover.png'),
+          'status': downloads.downloadStatusSuccess,
+          'fetched_info': 1,
+          'fetch_page': 1,
+          'page_count': 1,
+          'page_down': 1,
+          'deleting': 0,
+          'size_bytes': -1,
+          'created_at': now,
+          'updated_at': now,
+        });
+        await storage.db.insert('download_pages', <String, Object?>{
+          'comic_id': 701,
+          'page_index': 0,
+          'caption': '1',
+          'url': 'https://example.com/701/1.png',
+          'width': 1,
+          'height': 1,
+          'format': 'png',
+          'path': p.join(internalDownloads.path, '701', 'pages', '000001.png'),
+          'status': downloads.downloadStatusSuccess,
+        });
+
+        expect(await outsideCover.exists(), isTrue);
+        expect(await outsidePage.exists(), isTrue);
+
+        final report = await downloads.checkDownloadIntegrity(id: 701);
+        expect(report.isHealthy, isFalse);
+        expect(report.coverDamaged, isTrue);
+        expect(report.missingOrCorruptPageIndices, equals(const <int>[0]));
+
+        await expectLater(
+          offline.resolveOfflineDownloadImage(
+            offline.buildOfflineDownloadPageUri(701, 0),
+            decodeDimensions: false,
+          ),
+          throwsA(
+            isA<offline.OfflineDownloadImageException>().having(
+              (e) => e.message,
+              'message',
+              contains('missing or is not a real directory'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'unmounted external volume is skipped while internal root remains valid for both callers',
+      () async {
+        final internalBase = await createTempDir('unmount_skip_internal_');
+        final missingExternalPath = p.join(
+          Directory.systemTemp.path,
+          'wnacg_missing_ext_${DateTime.now().microsecondsSinceEpoch}',
+        );
+        await storage.initStorage(root: internalBase.path);
+
+        await storage.writeProperty(
+          downloadStorageRootPropertyKey,
+          missingExternalPath,
+        );
+        await storage.writeProperty(
+          downloadStorageKnownRootsPropertyKey,
+          jsonEncode(<String>[missingExternalPath]),
+        );
+        await initDownloadStorageLocation();
+
+        final internalFiles = await seedDownloadedComic(
+          comicId: 702,
+          volumeRootPath: storage.dataDir.path,
+          title: 'Internal Still Valid',
+        );
+
+        final bounds = await resolveDownloadsStorageBounds();
+        expect(bounds.approvedRoots, hasLength(1));
+        expect(
+          bounds.approvedRoots.single.resolvedDownloadsDir,
+          bounds.resolvedInternalDownloadsDir,
+        );
+
+        final internalReport = await downloads.checkDownloadIntegrity(id: 702);
+        expect(internalReport.isHealthy, isTrue);
+
+        final resolvedInternal = await offline.resolveOfflineDownloadImage(
+          offline.buildOfflineDownloadPageUri(702, 0),
+          decodeDimensions: false,
+        );
+        expect(resolvedInternal.localPath, internalFiles.pageFile.path);
+
+        // A comic on the unmounted external volume fails integrity and reports
+        // unavailable storage in offline resolver.
+        final now = DateTime.now().millisecondsSinceEpoch;
+        await storage.db.insert('downloads', <String, Object?>{
+          'id': 703,
+          'title': 'Missing SD Comic',
+          'cover': 'https://example.com/703/cover.png',
+          'cover_download': 1,
+          'cover_path': p.join(
+            missingExternalPath,
+            downloads.downloadsDirName,
+            '703',
+            'cover.png',
+          ),
+          'status': downloads.downloadStatusSuccess,
+          'fetched_info': 1,
+          'fetch_page': 1,
+          'page_count': 1,
+          'page_down': 1,
+          'deleting': 0,
+          'size_bytes': -1,
+          'created_at': now,
+          'updated_at': now,
+        });
+        await storage.db.insert('download_pages', <String, Object?>{
+          'comic_id': 703,
+          'page_index': 0,
+          'caption': '1',
+          'url': 'https://example.com/703/1.png',
+          'width': 1,
+          'height': 1,
+          'format': 'png',
+          'path': p.join(
+            missingExternalPath,
+            downloads.downloadsDirName,
+            '703',
+            'pages',
+            '000001.png',
+          ),
+          'status': downloads.downloadStatusSuccess,
+        });
+
+        final missingReport = await downloads.checkDownloadIntegrity(id: 703);
+        expect(missingReport.isHealthy, isFalse);
+
+        await expectLater(
+          offline.resolveOfflineDownloadImage(
+            offline.buildOfflineDownloadPageUri(703, 0),
+            decodeDimensions: false,
+          ),
+          throwsA(
+            isA<offline.OfflineDownloadImageException>().having(
+              (e) => e.message,
+              'message',
+              contains('storage volume is unavailable'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'traversal segments and control characters are rejected by both downloads integrity and offline resolver',
+      () async {
+        final internalBase = await createTempDir('traversal_internal_');
+        await storage.initStorage(root: internalBase.path);
+        await seedDownloadedComic(
+          comicId: 704,
+          volumeRootPath: storage.dataDir.path,
+          title: 'Traversal Test',
+        );
+
+        await storage.db.update(
+          'download_pages',
+          <String, Object?>{'path': 'downloads/704/../704/pages/000001.png'},
+          where: 'comic_id = ? AND page_index = ?',
+          whereArgs: const <Object?>[704, 0],
+        );
+
+        final traversalReport = await downloads.checkDownloadIntegrity(id: 704);
+        expect(traversalReport.isHealthy, isFalse);
+        expect(
+          traversalReport.missingOrCorruptPageIndices,
+          equals(const <int>[0]),
+        );
+
+        await expectLater(
+          offline.resolveOfflineDownloadImage(
+            offline.buildOfflineDownloadPageUri(704, 0),
+            decodeDimensions: false,
+          ),
+          throwsA(
+            isA<offline.OfflineDownloadImageException>().having(
+              (e) => e.message,
+              'message',
+              contains('disallowed traversal segments'),
+            ),
+          ),
+        );
+
+        await storage.db.update(
+          'download_pages',
+          <String, Object?>{'path': 'downloads/704/pages/000001.png\u0000'},
+          where: 'comic_id = ? AND page_index = ?',
+          whereArgs: const <Object?>[704, 0],
+        );
+
+        final ctrlReport = await downloads.checkDownloadIntegrity(id: 704);
+        expect(ctrlReport.isHealthy, isFalse);
+        expect(ctrlReport.missingOrCorruptPageIndices, equals(const <int>[0]));
+
+        await expectLater(
+          offline.resolveOfflineDownloadImage(
+            offline.buildOfflineDownloadPageUri(704, 0),
+            decodeDimensions: false,
+          ),
+          throwsA(
+            isA<offline.OfflineDownloadImageException>().having(
+              (e) => e.message,
+              'message',
+              contains('empty or invalid path'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'relative-path containment allows internal downloads relative paths and rejects sibling dataDir paths for both callers',
+      () async {
+        final internalBase = await createTempDir('relative_internal_');
+        await storage.initStorage(root: internalBase.path);
+        final seeded = await seedDownloadedComic(
+          comicId: 705,
+          volumeRootPath: storage.dataDir.path,
+          title: 'Relative Path Test',
+        );
+
+        // 1. Valid relative paths under downloads/ pass both callers.
+        await storage.db.update(
+          'downloads',
+          <String, Object?>{'cover_path': 'downloads/705/cover.png'},
+          where: 'id = ?',
+          whereArgs: const <Object?>[705],
+        );
+        await storage.db.update(
+          'download_pages',
+          <String, Object?>{'path': 'downloads/705/pages/000001.png'},
+          where: 'comic_id = ? AND page_index = ?',
+          whereArgs: const <Object?>[705, 0],
+        );
+
+        final validReport = await downloads.checkDownloadIntegrity(id: 705);
+        expect(validReport.isHealthy, isTrue);
+
+        final validOffline = await offline.resolveOfflineDownloadImage(
+          offline.buildOfflineDownloadPageUri(705, 0),
+          decodeDimensions: false,
+        );
+        expect(validOffline.localPath, seeded.pageFile.path);
+
+        // 2. Relative path pointing to a sibling directory inside dataDir
+        // (outside downloads/) is rejected by both callers.
+        final siblingDir = Directory(p.join(storage.dataDir.path, 'other'))
+          ..createSync(recursive: true);
+        final siblingFile = File(p.join(siblingDir.path, '000001.png'))
+          ..writeAsBytesSync(_validPngBytes, flush: true);
+        expect(await siblingFile.exists(), isTrue);
+
+        await storage.db.update(
+          'download_pages',
+          <String, Object?>{'path': 'other/000001.png'},
+          where: 'comic_id = ? AND page_index = ?',
+          whereArgs: const <Object?>[705, 0],
+        );
+
+        final outsideReport = await downloads.checkDownloadIntegrity(id: 705);
+        expect(outsideReport.isHealthy, isFalse);
+        expect(
+          outsideReport.missingOrCorruptPageIndices,
+          equals(const <int>[0]),
+        );
+
+        await expectLater(
+          offline.resolveOfflineDownloadImage(
+            offline.buildOfflineDownloadPageUri(705, 0),
+            decodeDimensions: false,
+          ),
+          throwsA(
+            isA<offline.OfflineDownloadImageException>().having(
+              (e) => e.message,
+              'message',
+              contains('outside the downloads directory'),
+            ),
+          ),
+        );
       },
     );
   });

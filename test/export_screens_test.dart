@@ -1658,6 +1658,186 @@ void main() {
       expect(find.byKey(exportingCheckIntegrityButtonKey), findsNothing);
     },
   );
+
+  testWidgets(
+    'ExportingScreen formats cancelled Android SAF destination and preserves native label on retry',
+    (WidgetTester tester) async {
+      final storageRoot = createTempDirSync('saf_cancel_retry_');
+      final safTargetDir = createTempDirSync('saf_cancel_retry_out_');
+      const safUri =
+          'content://com.android.externalstorage.documents/tree/primary%3ADownload%2Fwnacg';
+      const nativeLabel = '自定义漫画导出目录';
+
+      await tester.runAsync(() async {
+        await initStorage(root: storageRoot.path);
+      });
+
+      debugExportIsAndroidOverride = true;
+      debugExportAndroidSdkIntOverride = 34;
+      debugSafExportBridgeOverride = _FakeWidgetSafBridge(
+        onPick: () async =>
+            const SafPickedTree(treeUri: safUri, displayLabel: nativeLabel),
+        onCheckAccess: (_) async => const SafTreeAccessResult(
+          accessible: true,
+          displayLabel: nativeLabel,
+        ),
+        resolveTargetDir: () => safTargetDir,
+      );
+
+      var attempt = 0;
+      final exportedFolders = <String>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ExportingScreen(
+            const <int>[731],
+            exportToDirForTest:
+                (
+                  String folder,
+                  List<int> comicIds,
+                  int exportType, {
+                  ExportCancelToken? cancelToken,
+                  ExportProgressCallback? onProgress,
+                }) async {
+                  attempt++;
+                  exportedFolders.add(folder);
+                  if (attempt <= 2) {
+                    throw const ExportCancelledException(
+                      'Export cancelled.',
+                      0,
+                      false,
+                    );
+                  }
+                },
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(find.byKey(exportingCbzFormatCardKey));
+      await pumpUntil(tester, () => find.text('导出已取消').evaluate().isNotEmpty);
+
+      expect(find.text('保存位置：$nativeLabel'), findsOneWidget);
+      expect(find.textContaining('content://'), findsNothing);
+      expect(find.textContaining('primary%3A'), findsNothing);
+
+      // Retry once -> still cancels, native displayLabel is preserved instead of
+      // falling back to the decoded URI path.
+      await tester.tap(find.byKey(exportingRetryButtonKey));
+      await pumpUntil(
+        tester,
+        () => attempt == 2 && find.text('导出已取消').evaluate().isNotEmpty,
+      );
+
+      expect(exportedFolders, <String>[safUri, safUri]);
+      expect(find.text('保存位置：$nativeLabel'), findsOneWidget);
+      expect(find.textContaining('content://'), findsNothing);
+      expect(find.textContaining('primary%3A'), findsNothing);
+
+      // Retry again -> finishes and still renders the preserved native label.
+      await tester.tap(find.byKey(exportingRetryButtonKey));
+      await pumpUntil(tester, () => find.text('导出完成').evaluate().isNotEmpty);
+
+      expect(exportedFolders, <String>[safUri, safUri, safUri]);
+      expect(find.text(nativeLabel), findsOneWidget);
+      expect(find.textContaining('content://'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'ExportingScreen decodes cancelled Android SAF URI when native displayLabel is empty',
+    (WidgetTester tester) async {
+      final storageRoot = createTempDirSync('saf_cancel_fallback_');
+      final safTargetDir = createTempDirSync('saf_cancel_fallback_out_');
+      const safUri =
+          'content://com.android.externalstorage.documents/tree/primary%3ADownload%2Fwnacg';
+
+      await tester.runAsync(() async {
+        await initStorage(root: storageRoot.path);
+      });
+
+      debugExportIsAndroidOverride = true;
+      debugExportAndroidSdkIntOverride = 34;
+      debugSafExportBridgeOverride = _FakeWidgetSafBridge(
+        onPick: () async =>
+            const SafPickedTree(treeUri: safUri, displayLabel: ''),
+        onCheckAccess: (_) async =>
+            const SafTreeAccessResult(accessible: true, displayLabel: ''),
+        resolveTargetDir: () => safTargetDir,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ExportingScreen(
+            const <int>[732],
+            exportToDirForTest:
+                (
+                  String folder,
+                  List<int> comicIds,
+                  int exportType, {
+                  ExportCancelToken? cancelToken,
+                  ExportProgressCallback? onProgress,
+                }) async {
+                  throw const ExportCancelledException(
+                    'Export cancelled.',
+                    0,
+                    false,
+                  );
+                },
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await tester.tap(find.byKey(exportingZipFormatCardKey));
+      await pumpUntil(tester, () => find.text('导出已取消').evaluate().isNotEmpty);
+
+      expect(find.text('保存位置：Download / wnacg'), findsOneWidget);
+      expect(find.textContaining('content://'), findsNothing);
+      expect(find.textContaining('primary%3A'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'ExportingScreen keeps iOS Files label and hides sandbox path on iOS cancel',
+    (WidgetTester tester) async {
+      const fakeSandboxPath =
+          '/var/mobile/Containers/Data/Application/1234-5678/Documents';
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ExportingScreen(
+            const <int>[733],
+            isAndroidForTest: false,
+            isIOSForTest: true,
+            iosGetDocumentDirForTest: () async => fakeSandboxPath,
+            exportToDirForTest:
+                (
+                  String folder,
+                  List<int> comicIds,
+                  int exportType, {
+                  ExportCancelToken? cancelToken,
+                  ExportProgressCallback? onProgress,
+                }) async {
+                  throw const ExportCancelledException(
+                    'Export cancelled.',
+                    0,
+                    false,
+                  );
+                },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(exportingPdfFormatCardKey));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确定'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('导出已取消'), findsOneWidget);
+      expect(find.text('保存位置：iOS “文件”应用（本应用目录）'), findsOneWidget);
+      expect(find.textContaining(fakeSandboxPath), findsNothing);
+    },
+  );
 }
 
 class _FakeWidgetSafBridge implements SafExportBridge {

@@ -144,6 +144,45 @@ Future<account.AccountService> _authedService(
 void main() {
   tearDown(account.resetAccountServiceForTest);
 
+  for (final large in [false, true]) {
+    test('folder requests follow entry cookie rotation (large=$large)', () async {
+      final store = _MemStore();
+      final service = await _authedService(store, (request) async {
+        switch (request.url.path) {
+          case '/users-login.html':
+            return _loginRedirect();
+          case '/users-users_fav.html':
+            return _html(
+              _favHomeHtml() + (large ? ' ' * 32768 : ''),
+              headers: const {'set-cookie': 'MPIC_AUTH=rotated; Path=/'},
+            );
+          case '/users-users_fav-c-$_folderId.html':
+          case '/users-users_fav-c-$_folderId-page-2.html':
+            if (request.headers['cookie'] != 'MPIC_AUTH=rotated') {
+              return _html(
+                '',
+                statusCode: 302,
+                headers: const {'location': '/users-login.html'},
+              );
+            }
+            final page = request.url.path.contains('page-2') ? 2 : 1;
+            return _html(
+              _folderPageHtml(page: page, comicId: 5000 + page, favId: 9000 + page),
+            );
+          default:
+            fail('Unexpected request path');
+        }
+      });
+      final reader = service.favoritePageReader(
+        host: _origin,
+        partitionId: _folderId,
+      );
+      expect((await reader(1)).comics.single.id, 5001);
+      expect((await reader(2)).comics.single.id, 5002);
+      expect(store.entries[_origin], 'MPIC_AUTH=synth_50');
+    });
+  }
+
   test(
     '3-page folder reuses home/partition with 1 GET per later page',
     () async {

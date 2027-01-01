@@ -260,6 +260,168 @@ Future<void> _expectRejectedShelf({
 }
 
 void main() {
+  const gridCard = '''
+    <div class="wn-fav-card">
+      <div><a class="wn-fav-cover" href="/photos-index-aid-401.html">
+        <div><img data-src="/images/401.jpg"></div>
+      </a></div>
+      <div class="wn-fav-info">
+        <a class="wn-fav-title" href="photos-index-aid-401.html">Grid work</a>
+        <a class="wn-fav-tag" href="/albums-index-tag-demo.html">Tag</a>
+      </div>
+    </div>''';
+  const grid = '''
+    <div id="wn-fav" class="mo-fav">
+      <div id="wn-fav-grid" class="wn-fav-grid">$gridCard</div>
+      <div class="wn-fav-grid"></div>
+      <div class="block-pagination"><div class="page">
+        <a href="/users-users_fav-page-2.html">2</a>
+      </div></div>
+      <button id="wn-fav-del-btn">Delete</button>
+    </div>''';
+  test('mobile wn-fav grid reads cards without inventing deletion IDs', () async {
+    final fixture = await _warmShelfService(grid + ' ' * 88000);
+    final result = await fixture.service.favoriteList(
+      host: _origin,
+      partitionId: 0,
+      page: 1,
+    );
+    expect(fixture.requests, hasLength(1));
+    expect(result.maxPage, 2);
+    final work = result.comics.single;
+    expect(work.id, 401);
+    expect(work.title, 'Grid work');
+    expect(work.cover, '$_origin/images/401.jpg');
+    expect(work.favouriteId, 0);
+    expect(work.favouriteRecordId, 0);
+  });
+
+  test('mobile grid rejects conflicting, foreign and unrelated cards', () async {
+    for (final invalid in [
+      grid.replaceFirst('401.html', '402.html'),
+      grid.replaceFirst('/photos-', 'https://other.example/photos-'),
+      grid.replaceFirst('id="wn-fav-grid"', 'id="suggestions"'),
+      grid.replaceFirst('wn-fav-card', 'wn-fav-card promo'),
+      grid.replaceFirst('class="wn-fav-card"', 'class="wn-fav-card" data-aid="402"'),
+    ]) {
+      final fixture = await _warmShelfService(invalid);
+      await expectLater(
+        fixture.service.favoriteList(host: _origin, partitionId: 0, page: 1),
+        throwsA(isA<account.AccountUnrecognizedFavoritesListException>()),
+      );
+    }
+  });
+
+  const actions = '''
+    <div class="wn-fav-acts">
+      <a href="/photos-index-aid-401.html">立即阅读</a>
+      <a href="javascript:void(0)" onclick="return confirmRemove('users-fav_del-id-9201.html')">删除</a>
+    </div>''';
+  const fullGrid = '''
+    <div id="wn-fav" class="mo-fav">
+      <div class="mo-fav-bar"><a href="/users-users_fav-c-10.html">1</a></div>
+      <div id="wn-fav-grid" class="wn-fav-grid">
+        <div class="wn-fav-card" data-aid="401">
+          <label title="选择"><input value="401"><img src="/icon.png"></label>
+          <div class="wn-fav-cwrap">
+            <a class="wn-fav-cover" href="/photos-index-aid-401.html">
+              <div class="sr_cwrap"><img src="//cdn.example/401.jpg" alt="" loading="lazy"></div>
+            </a>
+            $actions
+          </div>
+          <div class="wn-fav-info">
+            <a class="wn-fav-title" href="/photos-index-aid-401.html" title="合成作品 完整标题">合成作品…</a>
+            <div class="wn-fav-pills"><a class="wn-fav-cat" href="/users-users_fav-c-10.html">1</a></div>
+            <div class="wn-fav-foot"><span title="日期">今天</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="block-pagination"><div class="page">
+        <a href="/users-users_fav-c-10-page-2.html">2</a>
+      </div></div>
+    </div>''';
+
+  test('grid action links cannot name folders or extend pagination', () async {
+    final page = fullGrid
+        .replaceFirst('<a href="/users-users_fav-c-10.html">1</a>', '')
+        .replaceFirst(actions, '''
+          <div class="wn-fav-acts">
+            <a href="/users-users_fav-c-10.html">查看分类</a>
+            <a href="/users-users_fav-c-10-page-99.html">返回列表</a>
+            <select name="favc_id"><option selected value="11">移至分类</option></select>
+          </div>''');
+    final service = await _warmService(
+      store: _InMemorySessionStore(),
+      handler: (request) async {
+        expect(request.method, 'GET');
+        if (request.url.path == '/users-login.html') return _html(_userCenterHtml);
+        return _html(page);
+      },
+    );
+    final folders = await service.favoritesPartitions(host: _origin);
+    expect(folders.partitionList.map((f) => f.name), ['1']);
+    final result = await service.favoriteList(
+      host: _origin,
+      partitionId: 10,
+      page: 1,
+      verifySelectedFolder: true,
+    );
+    expect(result.maxPage, 2);
+  });
+
+  test('grid folder and pagination preserve title, artwork and record identity', () async {
+    final service = await _warmService(
+      store: _InMemorySessionStore(),
+      handler: (request) async {
+        expect(request.method, 'GET');
+        switch (request.url.path) {
+          case '/users-login.html':
+            return _html(_userCenterHtml);
+          case '/users-users_fav.html':
+          case '/users-users_fav-c-10.html':
+            return _html(fullGrid + ' ' * 88000);
+          case '/users-users_fav-c-10-page-2.html':
+            return _html(fullGrid.replaceAll('401', '402').replaceAll('9201', '9202'));
+          default:
+            fail('Unexpected route');
+        }
+      },
+    );
+    final folders = await service.favoritesPartitions(host: _origin);
+    expect(folders.partitionList.single.id, 10);
+    expect(folders.partitionList.single.name, '1');
+    final reader = service.favoritePageReader(host: _origin, partitionId: 10);
+    for (final page in [1, 2]) {
+      final result = await reader(page);
+      expect(result.maxPage, 2);
+      final work = result.comics.single;
+      expect(work.title, '合成作品 完整标题');
+      expect(work.id, 400 + page);
+      expect(work.cover, 'https://cdn.example/${400 + page}.jpg');
+      expect(work.favouriteId, 0);
+      expect(work.favouriteRecordId, 9200 + page);
+    }
+  });
+
+  test('grid ignores unsafe deletion bindings and never uses action labels', () async {
+    for (final invalid in [
+      actions.replaceFirst('users-fav_del', 'https://other.example/users-fav_del'),
+      actions.replaceFirst('401.html', '402.html'),
+      actions + actions.replaceFirst('9201', '9202'),
+      actions.replaceFirst('9201', '0'),
+    ]) {
+      final fixture = await _warmShelfService(fullGrid
+          .replaceFirst(actions, invalid)
+          .replaceFirst(' title="合成作品 完整标题"', ''));
+      final result = await fixture.service.favoriteList(
+        host: _origin, partitionId: 0, page: 1,
+      );
+      expect(result.comics.single.title, '合成作品…');
+      expect(result.comics.single.favouriteRecordId, 0);
+      expect(result.comics.single.favouriteId, 0);
+    }
+  });
+
   tearDown(() {
     account.resetAccountServiceForTest();
   });

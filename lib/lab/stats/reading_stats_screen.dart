@@ -30,14 +30,11 @@ const Key readingStatsBottomSwitchKey = Key('READING_STATS_BOTTOM_SWITCH');
 /// without deleting underlying reading history or downloads.
 class ReadingStatsScreen extends StatefulWidget {
   final Future<ReadingStatsSnapshot> Function()? _loadStats;
-  final WidgetBuilder? _historyBuilderForTest;
 
   const ReadingStatsScreen({
     super.key,
     Future<ReadingStatsSnapshot> Function()? loadStats,
-    @visibleForTesting WidgetBuilder? historyBuilderForTest,
-  }) : _loadStats = loadStats,
-       _historyBuilderForTest = historyBuilderForTest;
+  }) : _loadStats = loadStats;
 
   @override
   State<ReadingStatsScreen> createState() => _ReadingStatsScreenState();
@@ -175,11 +172,7 @@ class _ReadingStatsScreenState extends State<ReadingStatsScreen> {
 
   Future<void> _openHistoryScreen() async {
     await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder:
-            widget._historyBuilderForTest ??
-            (_) => const ComicHistoriesScreen(),
-      ),
+      MaterialPageRoute<void>(builder: (_) => const ComicHistoriesScreen()),
     );
     if (mounted && readingStatsEnabled.value) {
       await _refreshStats();

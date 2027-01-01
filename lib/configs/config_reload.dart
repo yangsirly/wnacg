@@ -7,6 +7,7 @@ import '../lab/recommend/recommend_controller.dart'
 import '../lab/stats/reading_stats_access.dart' show reloadReadingStatsEnabled;
 import 'android_display_mode.dart';
 import 'app_orientation.dart';
+import 'app_update_state.dart';
 import 'content_convert.dart';
 import 'download_read_auto_clean.dart';
 import 'drag_region_lock.dart';
@@ -18,6 +19,7 @@ import 'no_reader_anime.dart';
 import 'pager_column_number.dart';
 import 'pager_controller_mode.dart';
 import 'pager_view_mode.dart';
+import 'privacy_shield.dart';
 import 'reader_background.dart';
 import 'reader_chapter_transition.dart';
 import 'reader_color_filter.dart';
@@ -81,6 +83,8 @@ Future<void> initRestorablePreferenceConfigs() async {
   await initReaderTwoPageDirection();
   await initTwoPageSingleCover();
   await initTheme();
+  await initPrivacyShield();
+  await initAppUpdateConfig();
   await initPagerColumnCount();
   await initPagerControllerMode();
   await initPagerViewMode();
@@ -140,6 +144,8 @@ Future<void> reloadRestoredConfigs({
       initReaderTwoPageDirection,
       initTwoPageSingleCover,
       initTheme,
+      initPrivacyShield,
+      initAppUpdateConfig,
       initPagerColumnCount,
       initPagerControllerMode,
       initPagerViewMode,

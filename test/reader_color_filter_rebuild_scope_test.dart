@@ -682,7 +682,9 @@ void main() {
           final visiblePages = find.byType(RawImage).evaluate().length;
           expect(visiblePages, greaterThanOrEqualTo(1));
           expect(
-            _countColorFilterLayers(tester.binding.renderView.debugLayer),
+            _countColorFilterLayers(
+              tester.binding.renderViews.single.debugLayer,
+            ),
             0,
           );
 
@@ -704,7 +706,9 @@ void main() {
             await tester.runAsync(() => setReaderFilterCustomBlendMode(mode));
             await tester.pump();
             expect(
-              _countColorFilterLayers(tester.binding.renderView.debugLayer),
+              _countColorFilterLayers(
+                tester.binding.renderViews.single.debugLayer,
+              ),
               equals(visiblePages),
               reason:
                   '$readerType + ${mode.name} should compose into 1 ColorFilterLayer per visible page',
@@ -719,7 +723,9 @@ void main() {
             await tester.runAsync(() => setReaderFilterCustomBlendMode(mode));
             await tester.pump();
             expect(
-              _countColorFilterLayers(tester.binding.renderView.debugLayer),
+              _countColorFilterLayers(
+                tester.binding.renderViews.single.debugLayer,
+              ),
               equals(visiblePages * 2),
               reason:
                   '$readerType + ${mode.name} should fall back to 2 ColorFilterLayers per visible page',
@@ -729,7 +735,9 @@ void main() {
           await tester.runAsync(() => resetReaderColorFilters());
           await tester.pump();
           expect(
-            _countColorFilterLayers(tester.binding.renderView.debugLayer),
+            _countColorFilterLayers(
+              tester.binding.renderViews.single.debugLayer,
+            ),
             0,
           );
           expect(tester.takeException(), isNull);

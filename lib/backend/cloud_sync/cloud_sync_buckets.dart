@@ -774,7 +774,11 @@ CloudSyncMaterialized materializeCloudSyncBuckets({
       recommend: buckets['recommend'],
       folder: buckets['recommend_folder'],
     );
-    properties[cloudSyncRecommendKey] = stitched.property;
+    // A folder-only pull must never translate missing metadata into a purge.
+    if (stitched.property.isNotEmpty ||
+        _isRecommendClear(buckets['recommend'])) {
+      properties[cloudSyncRecommendKey] = stitched.property;
+    }
     hasUnmatchedWholeFolder = stitched.hasUnmatchedWholeFolder;
     final materializedTombstones = _materializeRecommendTombstones(
       currentRaw: currentProperties[cloudSyncRecommendTombstonesKey],
@@ -872,24 +876,22 @@ stitchRecommendPropertyDetailed({
   Map<String, Object?>? recommend,
   Map<String, Object?>? folder,
 }) {
-  if (recommend != null &&
-      recommend['cleared'] == true &&
-      !_recommendHasPayload(recommend)) {
+  if (_isRecommendClear(recommend)) {
     return (property: '', hasUnmatchedWholeFolder: false);
   }
   final current = currentRaw == null || currentRaw.trim().isEmpty
       ? null
       : _tryDecodeMap(currentRaw);
   final folderEntries = _folderEntryMap(folder);
-  final hasRecommendBucket = recommend != null;
-  final base = recommend ?? _recommendDocFromProperty(current);
+  final hasRecommendBucket =
+      recommend != null && _recommendHasPayload(recommend);
+  final base = hasRecommendBucket
+      ? recommend
+      : _recommendDocFromProperty(current);
   final hasPendingFolderEntries = folderEntries.values.any(
     (entry) => !entry.cleared && entry.ids.isNotEmpty,
   );
   if (base.isEmpty || !_recommendHasPayload(base)) {
-    if (hasRecommendBucket && base['cleared'] == true) {
-      return (property: '', hasUnmatchedWholeFolder: false);
-    }
     if (current == null) {
       return (property: '', hasUnmatchedWholeFolder: hasPendingFolderEntries);
     }
@@ -1204,9 +1206,10 @@ CloudSyncMergeResult _mergeRecommend(
   final localAt = _docAt(local, localStyles);
   final remoteAt = _docAt(remote, remoteStyles);
   final preferRemote = remoteAt > localAt;
-  final enabled = preferRemote
-      ? remote['enabled'] == true
-      : local['enabled'] == true;
+  final preferredEnabled = (preferRemote ? remote : local)['enabled'];
+  final enabled = preferredEnabled is bool
+      ? preferredEnabled
+      : (preferRemote ? local : remote)['enabled'] == true;
   final activeCandidate = _string(
     preferRemote ? remote['activeStyleId'] : local['activeStyleId'],
   );
@@ -2558,6 +2561,12 @@ Map<String, Object?> _cleanImported(Map<Object?, Object?> imported) {
   };
 }
 
+bool _isRecommendClear(Map<String, Object?>? document) =>
+    document != null &&
+    document['cleared'] == true &&
+    _asInt(document['clearedAt']) > 0 &&
+    !_recommendHasPayload(document);
+
 bool _recommendHasPayload(Map<String, Object?> document) {
   if (document['enabled'] == true) {
     return true;
@@ -2801,8 +2810,21 @@ int _bucketUpdatedAt(String name, Map<String, Object?> document) {
         document['tombstones'],
         const CloudSyncMergeLimits(),
       );
-      final docAt = _docAt(document, styles);
-      return docAt > tombstones.maxTimestamp ? docAt : tombstones.maxTimestamp;
+      // Only compare vote clocks for deletion. Changing the document clock
+      // on an unchanged merge would invalidate its digest and force a PUT.
+      var at = _docAt(document, styles);
+      for (final style in styles) {
+        // Single-row SQLite votes leave the property and style clocks unchanged.
+        final feedback = style['feedback'];
+        if (feedback is Map) {
+          for (final entry in feedback.values) {
+            if (entry is! Map) continue;
+            final voteAt = _asInt(entry['at']);
+            if (voteAt > at) at = voteAt;
+          }
+        }
+      }
+      return at > tombstones.maxTimestamp ? at : tombstones.maxTimestamp;
     case 'recommend_folder':
       var maxAt = 0;
       for (final entry in _folderEntryMap(document).values) {
@@ -3021,9 +3043,7 @@ String? _materializeRecommendTombstones({
   Map<String, Object?>? recommend,
   Map<String, Object?>? folder,
 }) {
-  if (recommend != null &&
-      recommend['cleared'] == true &&
-      !_recommendHasPayload(recommend)) {
+  if (_isRecommendClear(recommend)) {
     return '';
   }
   final hasRecommendTombstones =

@@ -363,9 +363,14 @@ class RecommendStore {
     final currentFeedbackSyncEpoch = _useSqliteTables
         ? storage.recommendFeedbackSyncEpoch
         : -1;
-    final String raw;
+    String raw;
     try {
       raw = await _kv.read(storageKey);
+      if (raw.isEmpty && _useSqliteTables) {
+        raw =
+            (await storage.readBackupProperties({storageKey}))[storageKey] ??
+            '';
+      }
     } catch (_) {
       _clearCachedSnapshot();
       rethrow;
@@ -1633,13 +1638,17 @@ class RecommendStore {
   /// Clears all persisted reading preference state (feedback, folder snapshot,
   /// imported tags) and disables the experiment back to default OFF.
   Future<RecommendStoredState> clearAndDisable() {
+    // Pin both stores before queueing. A login change can occur at any await.
+    final scope = _scopeProvider?.call();
+    final accountScope = recommendAccountScopeId(scope);
+    final storageKey = recommendStorageKeyForScope(scope);
     return _mutationQueue.run(() async {
-      final accountScope = currentAccountScope;
       if (_useSqliteTables) {
         await storage.deleteRecommendFeedbackForScope(accountScope);
         await storage.deleteRecommendFolderSnapshotsForScope(accountScope);
       }
-      await _writePayloadUnlocked('');
+      _clearCachedSnapshot();
+      await _kv.write(storageKey, '');
       try {
         final tombstonesKey = _tombstonesKey(accountScope);
         if ((await _kv.read(tombstonesKey)).isNotEmpty) {

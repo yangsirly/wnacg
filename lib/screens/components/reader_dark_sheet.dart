@@ -3,17 +3,19 @@ import 'package:flutter/material.dart';
 import '../../configs/appearance.dart' show AppAppearanceTheme;
 
 const Color kReaderDarkSheetSurfaceColor = Color(0xF21B1B1D);
+const Color kReaderPureBlackSheetSurfaceColor = Colors.black;
 const double kReaderDarkSheetTopRadius = 24.0;
 
 /// Builds a high-contrast Material 2 dark [ThemeData] for reader bottom sheets
 /// (`_onOpenBrightnessSheet`, `_ChapterDrawerSheet`, `_SettingPanel`, and
-/// `_AiReaderPanel`), preserving luminance-checked custom accent colors from
-/// [AppAppearanceTheme] and falling back to white when the accent luminance is
-/// 0.2 or lower.
+/// `_AiReaderPanel`), preserving luminance-checked custom accent colors and
+/// pure-black OLED mode from [AppAppearanceTheme] and falling back to white
+/// when the accent luminance is 0.2 or lower.
 ThemeData buildReaderDarkSheetTheme(ThemeData base) {
   final baseScheme = base.colorScheme;
-  final hasCustomAccent =
-      base.extension<AppAppearanceTheme>()?.accentColor != null;
+  final appearance = base.extension<AppAppearanceTheme>();
+  final hasCustomAccent = appearance?.accentColor != null;
+  final isPureBlack = appearance?.pureBlackDarkMode ?? false;
   final controlAccent =
       hasCustomAccent && baseScheme.primary.computeLuminance() > 0.2
       ? baseScheme.primary
@@ -26,13 +28,29 @@ ThemeData buildReaderDarkSheetTheme(ThemeData base) {
     onPrimary: onAccent,
     secondary: controlAccent,
     onSecondary: onAccent,
-    surface: const Color(0xFF1A1A1A),
+    surface: isPureBlack ? Colors.black : const Color(0xFF1A1A1A),
+    surfaceContainerLowest: isPureBlack
+        ? Colors.black
+        : const Color(0xFF121214),
+    surfaceContainerLow: isPureBlack ? Colors.black : const Color(0xFF1A1A1A),
+    surfaceContainer: isPureBlack
+        ? const Color(0xFF050505)
+        : const Color(0xFF202022),
+    surfaceContainerHigh: isPureBlack
+        ? const Color(0xFF0A0A0A)
+        : const Color(0xFF27272A),
+    surfaceContainerHighest: isPureBlack
+        ? const Color(0xFF101010)
+        : const Color(0xFF2F2F33),
     onSurface: Colors.white,
     onSurfaceVariant: Colors.white70,
   );
   return base.copyWith(
     brightness: Brightness.dark,
     colorScheme: darkScheme,
+    canvasColor: isPureBlack ? Colors.black : base.canvasColor,
+    cardColor: isPureBlack ? Colors.black : base.cardColor,
+    dividerColor: isPureBlack ? Colors.white24 : base.dividerColor,
     textTheme: base.textTheme.apply(
       bodyColor: Colors.white,
       displayColor: Colors.white,
@@ -50,7 +68,9 @@ ThemeData buildReaderDarkSheetTheme(ThemeData base) {
       overlayColor: controlAccent.withValues(alpha: 0.24),
       activeTickMarkColor: Colors.transparent,
       inactiveTickMarkColor: Colors.transparent,
-      valueIndicatorColor: const Color(0xFF2B2B2B),
+      valueIndicatorColor: isPureBlack
+          ? const Color(0xFF141414)
+          : const Color(0xFF2B2B2B),
       valueIndicatorTextStyle: const TextStyle(color: Colors.white),
     ),
     switchTheme: base.switchTheme.copyWith(
@@ -73,16 +93,20 @@ ThemeData buildReaderDarkSheetTheme(ThemeData base) {
     ),
     chipTheme: base.chipTheme.copyWith(
       brightness: Brightness.dark,
-      backgroundColor: const Color(0xFF2A2A2C),
+      backgroundColor: isPureBlack ? Colors.black : const Color(0xFF2A2A2C),
       selectedColor: controlAccent,
-      disabledColor: const Color(0xFF232326),
+      disabledColor: isPureBlack
+          ? const Color(0xFF0A0A0A)
+          : const Color(0xFF232326),
       secondarySelectedColor: controlAccent,
       labelStyle: const TextStyle(color: Colors.white),
       secondaryLabelStyle: TextStyle(
         color: onAccent,
         fontWeight: FontWeight.w500,
       ),
-      side: const BorderSide(color: Colors.white24),
+      side: BorderSide(
+        color: isPureBlack ? const Color(0x42FFFFFF) : Colors.white24,
+      ),
     ),
     elevatedButtonTheme: ElevatedButtonThemeData(
       style: ElevatedButton.styleFrom(
@@ -182,15 +206,23 @@ class ReaderDarkSheetChrome extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final sheetTheme = buildReaderDarkSheetTheme(Theme.of(context));
+    final baseTheme = Theme.of(context);
+    final isPureBlack =
+        baseTheme.extension<AppAppearanceTheme>()?.pureBlackDarkMode ?? false;
+    final sheetTheme = buildReaderDarkSheetTheme(baseTheme);
     return Theme(
       data: sheetTheme,
       child: Material(
-        color: kReaderDarkSheetSurfaceColor,
-        shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(
+        color: isPureBlack
+            ? kReaderPureBlackSheetSurfaceColor
+            : kReaderDarkSheetSurfaceColor,
+        shape: RoundedRectangleBorder(
+          borderRadius: const BorderRadius.vertical(
             top: Radius.circular(kReaderDarkSheetTopRadius),
           ),
+          side: isPureBlack
+              ? const BorderSide(color: Color(0x2EFFFFFF), width: 0.75)
+              : BorderSide.none,
         ),
         clipBehavior: Clip.antiAlias,
         child: SafeArea(

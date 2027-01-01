@@ -240,10 +240,3 @@ Widget readerEinkFlashSetting() {
     },
   );
 }
-
-void resetReaderEinkFlashConfigForTest() {
-  readerEinkFlashEnabledNotifier.value = false;
-  readerEinkFlashColorNotifier.value = ReaderEinkFlashColor.black;
-  readerEinkFlashDurationMsNotifier.value = readerEinkFlashDurationDefaultMs;
-  readerEinkFlashIntervalNotifier.value = readerEinkFlashIntervalDefault;
-}

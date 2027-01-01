@@ -26,6 +26,8 @@ import 'package:wnacg/lab/recommend/recommend_controller.dart'
         TagRecommendController,
         addExcludedTagToRecommendWithUndo,
         labTagRecommendController;
+import 'package:wnacg/lab/share/reading_list_picker_sheet.dart';
+import 'package:wnacg/lab/share/reading_list_store.dart';
 import 'package:wnacg/lab/shelf/later_controller.dart';
 import 'package:wnacg/screens/comic_info_screen.dart'
     show buildCanonicalWnacgComicUrl;
@@ -35,6 +37,9 @@ import 'package:wnacg/screens/components/images.dart';
 const Key comicQuickActionSheetKey = Key('COMIC_QUICK_ACTION_SHEET');
 const Key comicQuickActionFavoriteKey = Key('COMIC_QUICK_ACTION_FAVORITE');
 const Key comicQuickActionLaterKey = Key('COMIC_QUICK_ACTION_LATER');
+const Key comicQuickActionReadingListKey = Key(
+  'COMIC_QUICK_ACTION_READING_LIST',
+);
 const Key comicQuickActionDownloadKey = Key('COMIC_QUICK_ACTION_DOWNLOAD');
 const Key comicQuickActionCopyKey = Key('COMIC_QUICK_ACTION_COPY');
 const Key comicQuickActionSelectKey = Key('COMIC_QUICK_ACTION_SELECT');
@@ -602,6 +607,7 @@ Future<void> showComicQuickActionSheet(
   TagRecommendController? recommendController,
   ComicTagCache? tagCache,
   DiscoverFilterMetadataIndex? metadataIndex,
+  ReadingListStore? readingListStore,
 }) {
   final parentContext = context;
   final activeOrigin = host_config.host;
@@ -636,6 +642,20 @@ Future<void> showComicQuickActionSheet(
           Navigator.of(sheetContext).pop();
           unawaited(toggleLaterWithFeedback(parentContext, comic));
         },
+        onAddToReadingList: comic.id > 0
+            ? () {
+                Navigator.of(sheetContext).pop();
+                unawaited(
+                  showReadingListPickerSheet(
+                    parentContext,
+                    comic: comic,
+                    tags: localTags,
+                    sourceHost: activeOrigin,
+                    store: readingListStore,
+                  ),
+                );
+              }
+            : null,
         onDownload: () {
           Navigator.of(sheetContext).pop();
           unawaited(
@@ -696,6 +716,7 @@ class ComicQuickActionSheet extends StatelessWidget {
   final ComicSimple comic;
   final VoidCallback onFavorite;
   final VoidCallback onToggleLater;
+  final VoidCallback? onAddToReadingList;
   final VoidCallback onDownload;
   final VoidCallback onCopy;
   final VoidCallback? onEnterMultiSelect;
@@ -708,6 +729,7 @@ class ComicQuickActionSheet extends StatelessWidget {
     required this.comic,
     required this.onFavorite,
     required this.onToggleLater,
+    this.onAddToReadingList,
     required this.onDownload,
     required this.onCopy,
     this.onEnterMultiSelect,
@@ -801,6 +823,14 @@ class ComicQuickActionSheet extends StatelessWidget {
                 title: Text(isLater ? '移出稍后再看' : '加入稍后再看'),
                 onTap: onToggleLater,
               ),
+              if (onAddToReadingList != null)
+                ListTile(
+                  key: comicQuickActionReadingListKey,
+                  minTileHeight: 48,
+                  leading: const Icon(Icons.playlist_add),
+                  title: const Text('加入阅读清单'),
+                  onTap: onAddToReadingList,
+                ),
               ListTile(
                 key: comicQuickActionDownloadKey,
                 minTileHeight: 48,

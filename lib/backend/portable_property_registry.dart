@@ -118,6 +118,17 @@ const Set<String> portableSettingsKeys = <String>{
   'numeric_search_source',
 };
 
+/// Installation-specific state. Never restored or synced.
+const appUpdateCachedReleaseProperty = 'app_update.cached_release';
+const appUpdateLastPromptedProperty = 'app_update.last_prompted_version';
+const deviceLocalUpdateKeys = <String>{
+  appUpdateCachedReleaseProperty,
+  appUpdateLastPromptedProperty,
+  'app_update.auto_check',
+  'app_update.last_checked_at',
+  'app_update.ignored_version',
+};
+
 /// Device-local preference keys preserved by local backup only (excluded from
 /// cross-device cloud sync).
 const Set<String> deviceLocalBackupPropertyKeys = <String>{

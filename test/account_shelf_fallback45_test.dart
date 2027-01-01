@@ -175,6 +175,61 @@ Future<account.AccountService> _warmService({
 
 void main() {
   group('Shelf +45 single desktop-UA read-only fallback', () {
+    test('verified all-shelf F10 shell gets one guarded desktop read', () async {
+      final requests = <http.Request>[];
+      var desktop = _desktopRestoredAllShelfHtml;
+      var mobile = '<html><body><main>我的書架</main></body></html>';
+      final service = await _warmService(
+        store: _InMemorySessionStore(),
+        handler: (request) async {
+          expect(request.method, 'GET');
+          expect(request.url.origin, _origin);
+          if (request.url.path == '/users-login.html') {
+            return _html(_userCenterHtml);
+          }
+          expect(request.url.path, account.verifiedFavoritesPath);
+          requests.add(request);
+          final isDesktop =
+              request.headers['User-Agent'] == account.accountDesktopUserAgent;
+          return _html(isDesktop ? desktop : mobile);
+        },
+      );
+      await expectLater(
+        service.favoriteList(host: _origin, partitionId: 0, page: 1),
+        throwsA(predicate((e) => account.favoriteListIssueCode(e) == 'F10')),
+      );
+      expect(requests, hasLength(1));
+      requests.clear();
+      await service.loginUser(host: _origin);
+      final reader = service.favoritePageReader(
+        host: _origin,
+        partitionId: 0,
+        expectedSession: service.currentSessionToken(host: _origin),
+      );
+      expect((await reader(1)).comics.single.id, 3001);
+      expect(requests.map((r) => r.headers['User-Agent']), [
+        account.accountDefaultUserAgent,
+        account.accountDesktopUserAgent,
+      ]);
+
+      requests.clear();
+      mobile = _defaultOnlyWithoutListHtml + ' ' * 32768;
+      desktop = _defaultOnlyWithoutListHtml;
+      await expectLater(
+        service.favoriteList(host: _origin, partitionId: 0, page: 1),
+        throwsA(predicate((e) => account.favoriteListIssueCode(e) == 'F10/D10')),
+      );
+      expect(requests, hasLength(2));
+
+      requests.clear();
+      mobile = '<html><body>系统维护中，请稍后再试</body></html>';
+      await expectLater(
+        service.favoriteList(host: _origin, partitionId: 0, page: 1),
+        throwsA(isA<account.AccountException>()),
+      );
+      expect(requests, hasLength(1));
+    });
+
     test('restores all-shelf list with single desktop GET on same verified URL',
         () async {
       final store = _InMemorySessionStore();

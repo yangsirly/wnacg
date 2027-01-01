@@ -20,9 +20,9 @@ import '../../lab/shelf/later_controller.dart';
 import 'comic_list.dart';
 import 'comic_quick_action_sheet.dart';
 import 'content_error.dart';
-import 'content_loading.dart';
 import 'error_types.dart';
 import 'feed_prefetch_controller.dart';
+import 'skeleton_loader.dart' show ComicFeedSkeleton, SkeletonContentSwitcher;
 import '../update_position_store.dart';
 
 const String _historyDeleteMenuName = '删除此条历史记录';
@@ -659,173 +659,226 @@ class _PageJumpDialogState extends State<_PageJumpDialog> {
   }
 }
 
+/// Shared filter-empty recovery scaffold rendered when all loaded comics are
+/// hidden by local filters, feed exclusions, or search tag exclusions.
+///
+/// When [filterContext] is `null`, omits the pagination button and error text
+/// while preserving [AlwaysScrollableScrollPhysics] for pull-to-refresh.
+class ComicFilterEmptyScaffold extends StatelessWidget {
+  final ComicPagerFilterEmptyContext? filterContext;
+  final String titleText;
+  final String subtitleText;
+  final Widget? secondaryAction;
+  final double secondaryActionSpacing;
+  final Key? scrollViewKey;
+  final Key? errorKey;
+  final Key? loadNextButtonKey;
+
+  const ComicFilterEmptyScaffold({
+    super.key,
+    this.filterContext,
+    required this.titleText,
+    required this.subtitleText,
+    this.secondaryAction,
+    this.secondaryActionSpacing = 12,
+    this.scrollViewKey,
+    this.errorKey,
+    this.loadNextButtonKey,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final iconColor = colors.onSurface.withValues(alpha: 0.55);
+    final pagerContext = filterContext;
+    final hasMorePages = pagerContext?.hasMorePages ?? false;
+    final isLoadingNextPage = pagerContext?.isLoadingNextPage ?? false;
+    final hasError = pagerContext?.loadNextPageError != null;
+    final action = secondaryAction;
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        return SingleChildScrollView(
+          key: scrollViewKey,
+          physics: const AlwaysScrollableScrollPhysics(),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: constraints.maxHeight),
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 24,
+                  vertical: 28,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 64,
+                      height: 64,
+                      decoration: BoxDecoration(
+                        color: colors.surfaceContainerLow,
+                        shape: BoxShape.circle,
+                      ),
+                      alignment: Alignment.center,
+                      child: Icon(
+                        Icons.filter_alt_off_outlined,
+                        size: 32,
+                        color: iconColor,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      titleText,
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 6),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 280),
+                      child: Text(
+                        subtitleText,
+                        textAlign: TextAlign.center,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    if (hasError) ...[
+                      const SizedBox(height: 10),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 280),
+                        child: Text(
+                          '加载下一页失败，请检查网络后重试。',
+                          key: errorKey,
+                          textAlign: TextAlign.center,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: colors.error,
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (hasMorePages || action != null) ...[
+                      const SizedBox(height: 20),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 260),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (hasMorePages) ...[
+                              SizedBox(
+                                width: double.infinity,
+                                child: FilledButton(
+                                  key: loadNextButtonKey,
+                                  style: FilledButton.styleFrom(
+                                    minimumSize: const Size(
+                                      double.infinity,
+                                      44,
+                                    ),
+                                  ),
+                                  onPressed: isLoadingNextPage
+                                      ? null
+                                      : pagerContext?.onLoadNextPage,
+                                  child: isLoadingNextPage
+                                      ? const Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          mainAxisAlignment:
+                                              MainAxisAlignment.center,
+                                          children: [
+                                            SizedBox(
+                                              width: 16,
+                                              height: 16,
+                                              child: CircularProgressIndicator(
+                                                strokeWidth: 2,
+                                              ),
+                                            ),
+                                            SizedBox(width: 8),
+                                            Flexible(
+                                              child: Text(
+                                                '正在加载下一页…',
+                                                textAlign: TextAlign.center,
+                                              ),
+                                            ),
+                                          ],
+                                        )
+                                      : Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          mainAxisAlignment:
+                                              MainAxisAlignment.center,
+                                          children: [
+                                            Flexible(
+                                              child: Text(
+                                                hasError ? '重试加载下一页' : '加载下一页',
+                                                textAlign: TextAlign.center,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 6),
+                                            Icon(
+                                              hasError
+                                                  ? Icons.refresh_rounded
+                                                  : Icons
+                                                        .arrow_downward_rounded,
+                                              size: 18,
+                                            ),
+                                          ],
+                                        ),
+                                ),
+                              ),
+                              if (action != null)
+                                SizedBox(height: secondaryActionSpacing),
+                            ],
+                            ?action,
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
 Widget _buildFilterEmptyView(
   BuildContext context, {
   required String title,
   required ComicPagerFilterEmptyContext filterContext,
   VoidCallback? onClearFilter,
 }) {
-  final theme = Theme.of(context);
-  final colors = theme.colorScheme;
-  final iconColor = colors.onSurface.withValues(alpha: 0.55);
   final totalLoadedCount = filterContext.totalLoadedCount;
   final loadedPages = filterContext.loadedPages;
   final maxPage = filterContext.maxPage;
   final hasMorePages = filterContext.hasMorePages;
-  final isLoadingNextPage = filterContext.isLoadingNextPage;
-  final hasError = filterContext.loadNextPageError != null;
   final subtitleText = maxPage > 1
       ? (hasMorePages
             ? '已加载 $loadedPages / $maxPage 页（共 $totalLoadedCount 项），可继续加载下一页或清除筛选条件。'
             : '已加载全部 $loadedPages / $maxPage 页（共 $totalLoadedCount 项），当前筛选条件下暂无匹配内容，可清除筛选查看全部。')
       : '当前已加载 $totalLoadedCount 项，暂无匹配内容，可清除筛选查看全部。';
-  return LayoutBuilder(
-    builder: (BuildContext context, BoxConstraints constraints) {
-      return SingleChildScrollView(
-        key: comicPagerFilterEmptyViewKey,
-        physics: const AlwaysScrollableScrollPhysics(),
-        child: ConstrainedBox(
-          constraints: BoxConstraints(minHeight: constraints.maxHeight),
-          child: Center(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 64,
-                    height: 64,
-                    decoration: BoxDecoration(
-                      color: colors.surfaceContainerLow,
-                      shape: BoxShape.circle,
-                    ),
-                    alignment: Alignment.center,
-                    child: Icon(
-                      Icons.filter_alt_off_outlined,
-                      size: 32,
-                      color: iconColor,
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    title,
-                    textAlign: TextAlign.center,
-                    style: theme.textTheme.titleMedium,
-                  ),
-                  const SizedBox(height: 6),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 280),
-                    child: Text(
-                      subtitleText,
-                      textAlign: TextAlign.center,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: colors.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                  if (hasError) ...[
-                    const SizedBox(height: 10),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 280),
-                      child: Text(
-                        '加载下一页失败，请检查网络后重试。',
-                        key: comicPagerFilterEmptyErrorKey,
-                        textAlign: TextAlign.center,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: colors.error,
-                        ),
-                      ),
-                    ),
-                  ],
-                  if (hasMorePages || onClearFilter != null) ...[
-                    const SizedBox(height: 20),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 260),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (hasMorePages) ...[
-                            SizedBox(
-                              width: double.infinity,
-                              child: FilledButton(
-                                key: comicPagerFilterEmptyLoadNextButtonKey,
-                                style: FilledButton.styleFrom(
-                                  minimumSize: const Size(double.infinity, 44),
-                                ),
-                                onPressed: isLoadingNextPage
-                                    ? null
-                                    : filterContext.onLoadNextPage,
-                                child: isLoadingNextPage
-                                    ? const Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.center,
-                                        children: [
-                                          SizedBox(
-                                            width: 16,
-                                            height: 16,
-                                            child: CircularProgressIndicator(
-                                              strokeWidth: 2,
-                                            ),
-                                          ),
-                                          SizedBox(width: 8),
-                                          Flexible(
-                                            child: Text(
-                                              '正在加载下一页…',
-                                              textAlign: TextAlign.center,
-                                            ),
-                                          ),
-                                        ],
-                                      )
-                                    : Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.center,
-                                        children: [
-                                          Flexible(
-                                            child: Text(
-                                              hasError ? '重试加载下一页' : '加载下一页',
-                                              textAlign: TextAlign.center,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 6),
-                                          Icon(
-                                            hasError
-                                                ? Icons.refresh_rounded
-                                                : Icons.arrow_downward_rounded,
-                                            size: 18,
-                                          ),
-                                        ],
-                                      ),
-                              ),
-                            ),
-                            if (onClearFilter != null)
-                              const SizedBox(height: 10),
-                          ],
-                          if (onClearFilter != null)
-                            SizedBox(
-                              width: double.infinity,
-                              child: OutlinedButton.icon(
-                                key: comicPagerClearFilterButtonKey,
-                                style: OutlinedButton.styleFrom(
-                                  minimumSize: const Size(double.infinity, 44),
-                                ),
-                                onPressed: onClearFilter,
-                                icon: const Icon(Icons.clear, size: 18),
-                                label: const Text('清除筛选'),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ],
+  return ComicFilterEmptyScaffold(
+    filterContext: filterContext,
+    titleText: title,
+    subtitleText: subtitleText,
+    scrollViewKey: comicPagerFilterEmptyViewKey,
+    errorKey: comicPagerFilterEmptyErrorKey,
+    loadNextButtonKey: comicPagerFilterEmptyLoadNextButtonKey,
+    secondaryActionSpacing: 10,
+    secondaryAction: onClearFilter == null
+        ? null
+        : SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              key: comicPagerClearFilterButtonKey,
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(double.infinity, 44),
               ),
+              onPressed: onClearFilter,
+              icon: const Icon(Icons.clear, size: 18),
+              label: const Text('清除筛选'),
             ),
           ),
-        ),
-      );
-    },
   );
 }
 
@@ -3988,10 +4041,11 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
   Widget _buildStreamBody(BuildContext context) {
     if (_data.isEmpty) {
       if (_joining && !_hasLoadedOnce) {
-        return const ContentLoading(label: '加载中');
+        return const ComicFeedSkeleton();
       }
       if (!_joining && !_joinSuccess) {
         return RefreshIndicator(
+          key: const ValueKey<String>('stream_pager_error'),
           onRefresh: _onRefresh,
           child: _buildFullErrorView(
             context,
@@ -4009,6 +4063,7 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
       }
       if (_hasLoadedOnce && !_joining && _joinSuccess) {
         return RefreshIndicator(
+          key: const ValueKey<String>('stream_pager_empty'),
           onRefresh: _onRefresh,
           child: _buildEmptyListView(
             context,
@@ -4092,7 +4147,9 @@ class _StreamPagerState extends _ComicPagerBaseState<_StreamPager> {
     return Column(
       children: [
         _buildPagerBar(),
-        Expanded(child: _buildStreamBody(context)),
+        Expanded(
+          child: SkeletonContentSwitcher(child: _buildStreamBody(context)),
+        ),
       ],
     );
   }
@@ -4909,83 +4966,91 @@ class _PagerPagerState extends _ComicPagerBaseState<_PagerPager> {
         refreshOnHostChange: widget.refreshOnHostChange,
       );
     }
-    if (_loading) {
-      return const ContentLoading(label: '加载中');
-    }
     final visibleData = _visibleData;
     return Scaffold(
       appBar: _buildPagerBar(),
-      body: FeedVisibilityScope(
-        isActive: _isFeedVisible,
-        activeListenable: _feedVisibleNotifier,
-        child: RefreshIndicator(
-          onRefresh: _onPullRefresh,
-          child: _data.isEmpty
-              ? _buildEmptyListView(
-                  context,
-                  title: widget.emptyTitle,
+      body: SkeletonContentSwitcher(
+        child: _loading
+            ? const ComicFeedSkeleton()
+            : FeedVisibilityScope(
+                key: const ValueKey<String>('pager_body_content'),
+                isActive: _isFeedVisible,
+                activeListenable: _feedVisibleNotifier,
+                child: RefreshIndicator(
                   onRefresh: _onPullRefresh,
-                )
-              : (visibleData.isEmpty && widget.itemFilter != null)
-              ? (() {
-                  final filterContext = ComicPagerFilterEmptyContext(
-                    totalLoadedCount: _data.length,
-                    loadedPages: _currentPage,
-                    maxPage: _maxPage,
-                    hasMorePages: _currentPage < _maxPage,
-                    isLoadingNextPage: _loading || _loadingNextPageInline,
-                    loadNextPageError: _inlineNextPageError ?? _error,
-                    onLoadNextPage: _currentPage < _maxPage
-                        ? _loadNextPageManually
-                        : null,
-                  );
-                  return widget.filterEmptyBuilder?.call(
-                        context,
-                        filterContext,
-                      ) ??
-                      _buildFilterEmptyView(
-                        context,
-                        title: widget.filterEmptyTitle ?? '没有匹配的已加载作品',
-                        filterContext: filterContext,
-                        onClearFilter: widget.onClearFilter,
-                      );
-                })()
-              : ComicList(
-                  controller: _viewport.scroll,
-                  data: visibleData,
-                  dataVersion: _visibleDataVersion,
-                  selected: _selected,
-                  showViewedMark: _enableViewedMark,
-                  viewedMap: _viewedMap,
-                  showDownloadedMark: widget.showDownloadedMark,
-                  downloadedIds: widget.downloadedIds,
-                  menus: _effectiveMenus,
-                  onScrollMetrics: _onScrollMetrics,
-                  onCoverNetworkMetric: _networkEstimator.recordCoverMetric,
-                  onCoverNetworkError: _networkEstimator.recordCoverFailure,
-                  onComicInfoClosed: _refreshViewedMarkFor,
-                  onDeleteFavourite: (comic) =>
-                      _deleteItems(<ComicSimple>[comic], isBatch: false),
-                  onItemLongPressSelect: widget.longPressToSelect
-                      ? _onLongPressSelectItem
-                      : null,
-                  onItemQuickActions:
-                      widget.enableDiscoveryQuickActions &&
-                          !widget.longPressToSelect
-                      ? _onItemQuickActions
-                      : null,
-                  onSelectionItemToggled: _onSelectionItemToggled,
-                  onSelectionChanged: () {
-                    if (mounted) {
-                      setState(() {});
-                    }
-                  },
-                  onRequestRemoveFavourite: widget.showShelfItemRemoveAction
-                      ? _onTapSingleRemove
-                      : null,
-                  deleting: _isMutating,
+                  child: _data.isEmpty
+                      ? _buildEmptyListView(
+                          context,
+                          title: widget.emptyTitle,
+                          onRefresh: _onPullRefresh,
+                        )
+                      : (visibleData.isEmpty && widget.itemFilter != null)
+                      ? (() {
+                          final filterContext = ComicPagerFilterEmptyContext(
+                            totalLoadedCount: _data.length,
+                            loadedPages: _currentPage,
+                            maxPage: _maxPage,
+                            hasMorePages: _currentPage < _maxPage,
+                            isLoadingNextPage:
+                                _loading || _loadingNextPageInline,
+                            loadNextPageError: _inlineNextPageError ?? _error,
+                            onLoadNextPage: _currentPage < _maxPage
+                                ? _loadNextPageManually
+                                : null,
+                          );
+                          return widget.filterEmptyBuilder?.call(
+                                context,
+                                filterContext,
+                              ) ??
+                              _buildFilterEmptyView(
+                                context,
+                                title: widget.filterEmptyTitle ?? '没有匹配的已加载作品',
+                                filterContext: filterContext,
+                                onClearFilter: widget.onClearFilter,
+                              );
+                        })()
+                      : ComicList(
+                          controller: _viewport.scroll,
+                          data: visibleData,
+                          dataVersion: _visibleDataVersion,
+                          selected: _selected,
+                          showViewedMark: _enableViewedMark,
+                          viewedMap: _viewedMap,
+                          showDownloadedMark: widget.showDownloadedMark,
+                          downloadedIds: widget.downloadedIds,
+                          menus: _effectiveMenus,
+                          onScrollMetrics: _onScrollMetrics,
+                          onCoverNetworkMetric:
+                              _networkEstimator.recordCoverMetric,
+                          onCoverNetworkError:
+                              _networkEstimator.recordCoverFailure,
+                          onComicInfoClosed: _refreshViewedMarkFor,
+                          onDeleteFavourite: (comic) => _deleteItems(
+                            <ComicSimple>[comic],
+                            isBatch: false,
+                          ),
+                          onItemLongPressSelect: widget.longPressToSelect
+                              ? _onLongPressSelectItem
+                              : null,
+                          onItemQuickActions:
+                              widget.enableDiscoveryQuickActions &&
+                                  !widget.longPressToSelect
+                              ? _onItemQuickActions
+                              : null,
+                          onSelectionItemToggled: _onSelectionItemToggled,
+                          onSelectionChanged: () {
+                            if (mounted) {
+                              setState(() {});
+                            }
+                          },
+                          onRequestRemoveFavourite:
+                              widget.showShelfItemRemoveAction
+                              ? _onTapSingleRemove
+                              : null,
+                          deleting: _isMutating,
+                        ),
                 ),
-        ),
+              ),
       ),
     );
   }

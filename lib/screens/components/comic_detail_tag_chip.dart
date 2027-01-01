@@ -69,59 +69,66 @@ class ComicDetailTagChip extends StatelessWidget {
     if (!context.mounted) return;
     final action = await showModalBottomSheet<String>(
       context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
       builder: (BuildContext sheetContext) {
         final theme = Theme.of(sheetContext);
         return SafeArea(
           key: comicDetailTagSheetKey,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
-                child: Text(
-                  label,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.titleSmall,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+                  child: Text(
+                    label,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.titleSmall,
+                  ),
                 ),
-              ),
-              const Divider(height: 1),
-              ListTile(
-                key: comicDetailTagSheetCopyKey,
-                leading: const Icon(Icons.copy_rounded),
-                title: const Text('复制标签'),
-                onTap: () => Navigator.of(sheetContext).pop('copy'),
-              ),
-              ListTile(
-                key: comicDetailTagSheetSearchKey,
-                leading: const Icon(Icons.search_rounded),
-                title: const Text('搜索此标签'),
-                onTap: () => Navigator.of(sheetContext).pop('search'),
-              ),
-              if (onExcludeTag != null)
+                const Divider(height: 1),
                 ListTile(
-                  key: comicDetailTagSheetExcludeKey,
-                  leading: const Icon(Icons.block_rounded),
-                  title: const Text('搜索并排除此标签'),
-                  onTap: () => Navigator.of(sheetContext).pop('exclude'),
+                  key: comicDetailTagSheetCopyKey,
+                  leading: const Icon(Icons.copy_rounded),
+                  title: const Text('复制标签'),
+                  onTap: () => Navigator.of(sheetContext).pop('copy'),
                 ),
-              if (onAddToExclusionTemplate != null)
                 ListTile(
-                  key: comicDetailTagSheetAddTemplateKey,
-                  leading: const Icon(Icons.bookmark_add_outlined),
-                  title: const Text('加入排除模板'),
-                  onTap: () => Navigator.of(sheetContext).pop('add_template'),
+                  key: comicDetailTagSheetSearchKey,
+                  leading: const Icon(Icons.search_rounded),
+                  title: const Text('搜索此标签'),
+                  onTap: () => Navigator.of(sheetContext).pop('search'),
                 ),
-              if (onExcludeInPreferences != null)
-                ListTile(
-                  key: comicDetailTagSheetExcludeRecommendKey,
-                  leading: const Icon(Icons.visibility_off_outlined),
-                  title: const Text('在阅读偏好中排除此标签'),
-                  onTap: () =>
-                      Navigator.of(sheetContext).pop('exclude_preferences'),
-                ),
-            ],
+                if (onExcludeTag != null)
+                  ListTile(
+                    key: comicDetailTagSheetExcludeKey,
+                    leading: const Icon(Icons.block_rounded),
+                    title: const Text('搜索并排除此标签'),
+                    subtitle: const Text('仅在本次搜索结果中排除'),
+                    onTap: () => Navigator.of(sheetContext).pop('exclude'),
+                  ),
+                if (onAddToExclusionTemplate != null)
+                  ListTile(
+                    key: comicDetailTagSheetAddTemplateKey,
+                    leading: const Icon(Icons.bookmark_add_outlined),
+                    title: const Text('加入排除模板'),
+                    subtitle: const Text('保存到本地快捷模板，供搜索时复用'),
+                    onTap: () => Navigator.of(sheetContext).pop('add_template'),
+                  ),
+                if (onExcludeInPreferences != null)
+                  ListTile(
+                    key: comicDetailTagSheetExcludeRecommendKey,
+                    leading: const Icon(Icons.visibility_off_outlined),
+                    title: const Text('在阅读偏好中排除此标签'),
+                    subtitle: const Text('全局隐藏，自动生效于发现与搜索列表'),
+                    onTap: () =>
+                        Navigator.of(sheetContext).pop('exclude_preferences'),
+                  ),
+              ],
+            ),
           ),
         );
       },

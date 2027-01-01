@@ -100,6 +100,190 @@ class DownloadMigrationResult {
   });
 }
 
+/// Represents a validated downloads root directory on internal or mounted
+/// external storage.
+class ApprovedDownloadsRootEntry {
+  final String rawDownloadsDir;
+  final String resolvedDownloadsDir;
+
+  const ApprovedDownloadsRootEntry({
+    required this.rawDownloadsDir,
+    required this.resolvedDownloadsDir,
+  });
+}
+
+/// Resolved storage boundary information for internal and mounted external
+/// download roots.
+class ResolvedDownloadsStorageBounds {
+  final String canonicalDataDir;
+  final String rawInternalDownloadsDir;
+  final String resolvedInternalDownloadsDir;
+  final bool internalRootEscaped;
+  final List<ApprovedDownloadsRootEntry> approvedRoots;
+
+  const ResolvedDownloadsStorageBounds({
+    required this.canonicalDataDir,
+    required this.rawInternalDownloadsDir,
+    required this.resolvedInternalDownloadsDir,
+    required this.internalRootEscaped,
+    required this.approvedRoots,
+  });
+}
+
+final RegExp _downloadPathControlCharsPattern = RegExp(r'[\x00-\x1F\x7F]');
+final RegExp _downloadPathSplitPattern = RegExp(r'[/\\]');
+
+/// Resolves and validates internal and mounted external download storage roots.
+Future<ResolvedDownloadsStorageBounds> resolveDownloadsStorageBounds({
+  String? fallbackDataDirPath,
+}) async {
+  final basePath = fallbackDataDirPath ?? dataDir.path;
+  final rootDir = Directory(basePath);
+  final rawDataDir = p.normalize(rootDir.absolute.path);
+  final canonicalDataDir = p.normalize(await rootDir.resolveSymbolicLinks());
+  final rawInternalDownloadsDir = p.normalize(
+    p.join(rawDataDir, _downloadsSubdirName),
+  );
+  final canonicalInternalDownloadsDir = p.normalize(
+    p.join(canonicalDataDir, _downloadsSubdirName),
+  );
+
+  final approvedRoots = <ApprovedDownloadsRootEntry>[];
+  var resolvedInternalDownloadsDir = canonicalInternalDownloadsDir;
+  var internalRootEscaped = false;
+
+  final internalType = await FileSystemEntity.type(
+    canonicalInternalDownloadsDir,
+    followLinks: false,
+  );
+  if (internalType == FileSystemEntityType.directory) {
+    final resolvedInternal = p.normalize(
+      await Directory(canonicalInternalDownloadsDir).resolveSymbolicLinks(),
+    );
+    if (!p.isWithin(canonicalDataDir, resolvedInternal)) {
+      internalRootEscaped = true;
+    } else {
+      resolvedInternalDownloadsDir = resolvedInternal;
+      approvedRoots.add(
+        ApprovedDownloadsRootEntry(
+          rawDownloadsDir: rawInternalDownloadsDir,
+          resolvedDownloadsDir: resolvedInternal,
+        ),
+      );
+    }
+  }
+
+  for (final candidateDirPath in approvedDownloadsDirPaths(
+    fallbackDataDirPath: basePath,
+  )) {
+    final normCandidate = p.normalize(candidateDirPath);
+    if (normCandidate == rawInternalDownloadsDir ||
+        normCandidate == canonicalInternalDownloadsDir) {
+      continue;
+    }
+    try {
+      final parentRoot = Directory(p.dirname(normCandidate));
+      if (!await parentRoot.exists()) {
+        continue;
+      }
+      final canonicalParent = p.normalize(
+        await parentRoot.resolveSymbolicLinks(),
+      );
+      final extDownloadsDir = p.normalize(
+        p.join(canonicalParent, _downloadsSubdirName),
+      );
+      final extType = await FileSystemEntity.type(
+        extDownloadsDir,
+        followLinks: false,
+      );
+      if (extType != FileSystemEntityType.directory) {
+        continue;
+      }
+      final resolvedExt = p.normalize(
+        await Directory(extDownloadsDir).resolveSymbolicLinks(),
+      );
+      if (!p.isWithin(canonicalParent, resolvedExt)) {
+        continue;
+      }
+      approvedRoots.add(
+        ApprovedDownloadsRootEntry(
+          rawDownloadsDir: normCandidate,
+          resolvedDownloadsDir: resolvedExt,
+        ),
+      );
+    } catch (_) {
+      // Unmounted or inaccessible external volume; skip gracefully.
+    }
+  }
+
+  return ResolvedDownloadsStorageBounds(
+    canonicalDataDir: canonicalDataDir,
+    rawInternalDownloadsDir: rawInternalDownloadsDir,
+    resolvedInternalDownloadsDir: resolvedInternalDownloadsDir,
+    internalRootEscaped: internalRootEscaped,
+    approvedRoots: List<ApprovedDownloadsRootEntry>.unmodifiable(approvedRoots),
+  );
+}
+
+/// Returns `true` when [trimmedPath] is empty or contains ASCII control chars.
+bool hasDisallowedDownloadPathChars(String trimmedPath) {
+  return trimmedPath.isEmpty ||
+      _downloadPathControlCharsPattern.hasMatch(trimmedPath);
+}
+
+/// Returns `true` when [trimmedPath] contains any `..` traversal segment.
+bool hasDownloadPathTraversalSegment(String trimmedPath) {
+  return trimmedPath
+      .split(_downloadPathSplitPattern)
+      .any((segment) => segment == '..');
+}
+
+/// Normalizes a trimmed download path relative to [canonicalDataDir] when
+/// non-absolute, or directly when absolute.
+({bool isAbsolute, String candidatePath}) normalizeDownloadCandidatePath(
+  String trimmedPath, {
+  required String canonicalDataDir,
+}) {
+  final isAbsolute = p.isAbsolute(trimmedPath);
+  final candidatePath = isAbsolute
+      ? p.normalize(trimmedPath)
+      : p.normalize(p.join(canonicalDataDir, trimmedPath));
+  return (isAbsolute: isAbsolute, candidatePath: candidatePath);
+}
+
+/// Pre-resolution containment check for a normalized download [candidatePath].
+bool isDownloadCandidatePathWithinBounds(
+  String candidatePath, {
+  required bool isAbsolute,
+  required ResolvedDownloadsStorageBounds bounds,
+  bool relativeMustBeInternal = false,
+}) {
+  if (isAbsolute) {
+    return bounds.approvedRoots.any(
+      (entry) =>
+          p.isWithin(entry.resolvedDownloadsDir, candidatePath) ||
+          p.isWithin(entry.rawDownloadsDir, candidatePath),
+    );
+  }
+  if (relativeMustBeInternal) {
+    return p.isWithin(bounds.resolvedInternalDownloadsDir, candidatePath);
+  }
+  return bounds.approvedRoots.any(
+    (entry) => p.isWithin(entry.resolvedDownloadsDir, candidatePath),
+  );
+}
+
+/// Post-resolution containment check for a canonicalized file path against
+/// [approvedRoots].
+bool isResolvedDownloadPathWithinApprovedRoots(
+  String canonicalFilePath,
+  List<ApprovedDownloadsRootEntry> approvedRoots,
+) {
+  return approvedRoots.any(
+    (entry) => p.isWithin(entry.resolvedDownloadsDir, canonicalFilePath),
+  );
+}
+
 /// Domain error thrown when a download storage volume operation cannot proceed.
 class DownloadStorageException implements Exception {
   final String message;

@@ -317,11 +317,6 @@ Future<void>? _activeCapTrim;
 @visibleForTesting
 Future<void>? get activeCacheIndexHydrationForTest => _activeHydration?.future;
 
-/// Exposes the currently running background cache cap trim future for
-/// deterministic unit test synchronization.
-@visibleForTesting
-Future<void>? get activeImageCacheCapTrimForTest => _activeCapTrim;
-
 int _httpClientPoolEpoch = 0;
 String? _activeHttpClientPoolKey;
 final List<_PooledHttpClientEntry> _idleHttpClients =

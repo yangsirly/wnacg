@@ -22,7 +22,6 @@ import 'package:wnacg/screens/search_screen.dart';
 
 import 'components/comic_quick_action_sheet.dart';
 import 'components/content_error.dart';
-import 'components/content_loading.dart';
 import 'components/detail_cover_motion.dart';
 import 'components/error_types.dart';
 import 'components/feed_exclusion_controller.dart';
@@ -30,6 +29,8 @@ import 'components/feed_exclusion_widgets.dart';
 import 'components/images.dart';
 import 'components/main_tab_header.dart';
 import 'components/quick_resume.dart';
+import 'components/skeleton_loader.dart'
+    show HomeScreenSkeleton, SkeletonContentSwitcher;
 
 const Key homeCategoryActionKey = Key('HOME_CATEGORY_ACTION');
 const Key homeDiscoveryEntryCardKey = Key('HOME_DISCOVERY_ENTRY_CARD');
@@ -45,15 +46,12 @@ class HomeScreen extends StatefulWidget {
   final String? operatingSystemOverride;
   @visibleForTesting
   final Future<bool?> Function(BuildContext context)? onVerifyChallengeForTest;
-  @visibleForTesting
-  final Future<bool?> Function(BuildContext context)? onReloginForTest;
 
   const HomeScreen({
     this.onOpenUpdates,
     this.reselectListenable,
     this.operatingSystemOverride,
     this.onVerifyChallengeForTest,
-    this.onReloginForTest,
     super.key,
   });
 
@@ -343,7 +341,7 @@ class _HomeScreenState extends State<HomeScreen>
         onDiscovery: () => openRecommendDiscoveryScreen(context),
         onSearch: _openSearch,
       ),
-      body: _buildBody(context),
+      body: SkeletonContentSwitcher(child: _buildBody(context)),
     );
   }
 
@@ -351,9 +349,10 @@ class _HomeScreenState extends State<HomeScreen>
     final result = _result;
     if (result == null) {
       if (_loading) {
-        return const ContentLoading();
+        return const HomeScreenSkeleton();
       }
       return ContentError(
+        key: const ValueKey<String>('home_body_error'),
         error: _error,
         stackTrace: null,
         onRefresh: () => _loadHome(),
@@ -367,12 +366,12 @@ class _HomeScreenState extends State<HomeScreen>
         reloginButtonKey: homeReloginButtonKey,
         switchMirrorButtonKey: homeSwitchMirrorButtonKey,
         onVerifyChallenge: widget.onVerifyChallengeForTest,
-        onRelogin: widget.onReloginForTest,
         operatingSystemOverride: widget.operatingSystemOverride,
       );
     }
 
     return ListenableBuilder(
+      key: const ValueKey<String>('home_body_content'),
       listenable: _exclusionController,
       builder: (context, _) {
         final itemFilter = _exclusionController.itemFilterFor(

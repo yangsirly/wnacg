@@ -130,6 +130,7 @@ AndroidExportPermissionStatus _mapPermissionStatus(PermissionStatus status) {
 
 String _displayCancelledFolderLabel(
   String folder, {
+  String? savedLabel,
   required bool isIOS,
   required bool isAndroid,
 }) {
@@ -139,6 +140,9 @@ String _displayCancelledFolderLabel(
   final normalized = folder.trim().replaceAll(RegExp(r'[/\\]+$'), '');
   if (normalized.isEmpty) {
     return '';
+  }
+  if (normalized.startsWith('content://')) {
+    return formatExportDestinationLabel(normalized, savedLabel: savedLabel);
   }
   if (isAndroid) {
     const primaryPrefixes = <String>[
@@ -857,6 +861,7 @@ class _ExportingScreenState extends State<ExportingScreen> {
     final folder = _selectedFolder ?? '';
     final locationLabel = _displayCancelledFolderLabel(
       folder,
+      savedLabel: _selectedFolderLabel,
       isIOS: _isIOS,
       isAndroid: _isAndroid,
     );
@@ -940,7 +945,11 @@ class _ExportingScreenState extends State<ExportingScreen> {
                 key: exportingRetryButtonKey,
                 onPressed: _choosingFolder
                     ? null
-                    : () => _runExport(folder: folder, type: _selectedType!),
+                    : () => _runExport(
+                        folder: folder,
+                        displayLabel: _selectedFolderLabel,
+                        type: _selectedType!,
+                      ),
                 icon: const Icon(Icons.refresh, size: 18),
                 label: const Text('重新导出'),
               ),

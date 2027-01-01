@@ -575,6 +575,17 @@ String extractPlainText(dom.Element? root) {
     }
     if (node is dom.Element) {
       final tag = node.localName?.toLowerCase();
+      if (tag == 'img' &&
+          node.classes.contains('cmt-st') &&
+          root.classes.contains('plText') &&
+          !isBlockedAdNode(node)) {
+        // Preserve only the short text label of an official inline sticker.
+        final label = node.attributes['alt']?.trim() ?? '';
+        if (RegExp(r'^\[[^\[\]\r\n]{1,40}\]$').hasMatch(label)) {
+          buffer.write(label);
+        }
+        return;
+      }
       if (tag != null && _blockedNodeTags.contains(tag)) {
         return;
       }

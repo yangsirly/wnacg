@@ -10,9 +10,6 @@ const double readerDimOverlayMinOpacity = 0.0;
 const double readerDimOverlayMaxOpacity = 0.75;
 const double readerDimOverlayDefaultOpacity = 0.30;
 
-/// Warm dark-amber base color that dims bright comic pages while reducing glare.
-const Color readerDimOverlayWarmColor = Color(0xFF4A2800);
-
 final ValueNotifier<bool> readerDimOverlayEnabledNotifier = ValueNotifier<bool>(
   false,
 );

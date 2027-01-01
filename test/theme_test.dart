@@ -476,13 +476,34 @@ void main() {
         expect(dark.scaffoldBackgroundColor, Colors.black);
         expect(dark.canvasColor, Colors.black);
         expect(dark.cardColor, Colors.black);
-        // ignore: deprecated_member_use
-        expect(dark.dialogBackgroundColor, Colors.black);
         expect(dark.appBarTheme.backgroundColor, Colors.black);
         expect(dark.bottomNavigationBarTheme.backgroundColor, Colors.black);
         expect(dark.bottomSheetTheme.backgroundColor, Colors.black);
         expect(dark.bottomSheetTheme.modalBackgroundColor, Colors.black);
         expect(dark.colorScheme.surface, Colors.black);
+        expect(dark.colorScheme.surfaceContainerLowest, Colors.black);
+        expect(dark.colorScheme.surfaceContainerLow, Colors.black);
+        for (final tier in <Color>[
+          dark.colorScheme.surfaceContainerLowest,
+          dark.colorScheme.surfaceContainerLow,
+          dark.colorScheme.surfaceContainer,
+          dark.colorScheme.surfaceContainerHigh,
+          dark.colorScheme.surfaceContainerHighest,
+        ]) {
+          expect(
+            tier.computeLuminance(),
+            lessThan(0.01),
+            reason: 'Pure black container tier $tier is too bright ($darkCode)',
+          );
+          expect(
+            contrastRatio(tier, dark.colorScheme.onSurface),
+            greaterThanOrEqualTo(4.5),
+          );
+          expect(
+            contrastRatio(tier, dark.colorScheme.onSurfaceVariant),
+            greaterThanOrEqualTo(4.5),
+          );
+        }
         expect(dark.cardTheme.color, Colors.black);
         expect(dark.cardTheme.shape, isA<RoundedRectangleBorder>());
         expect(
@@ -497,7 +518,7 @@ void main() {
         );
         expect(dark.snackBarTheme.backgroundColor, const Color(0xFF2B2B2B));
 
-        // Light theme surfaces remain unchanged.
+        // Light theme surfaces and container tokens remain unchanged.
         final lightAfter = lightTheme!;
         expect(
           lightAfter.scaffoldBackgroundColor,
@@ -509,16 +530,42 @@ void main() {
           lightAfter.appBarTheme.backgroundColor,
           lightBefore.appBarTheme.backgroundColor,
         );
+        expect(
+          lightAfter.colorScheme.surfaceContainerLowest,
+          lightBefore.colorScheme.surfaceContainerLowest,
+        );
+        expect(
+          lightAfter.colorScheme.surfaceContainerLow,
+          lightBefore.colorScheme.surfaceContainerLow,
+        );
+        expect(
+          lightAfter.colorScheme.surfaceContainer,
+          lightBefore.colorScheme.surfaceContainer,
+        );
+        expect(
+          lightAfter.colorScheme.surfaceContainerHigh,
+          lightBefore.colorScheme.surfaceContainerHigh,
+        );
+        expect(
+          lightAfter.colorScheme.surfaceContainerHighest,
+          lightBefore.colorScheme.surfaceContainerHighest,
+        );
 
         // Changing and resetting accentColor preserves pureBlackDarkMode.
         await tester.runAsync(() => saveAccentColor(const Color(0xFF1976D2)));
         expect(appearance.pureBlackDarkMode, isTrue);
         expect(darkTheme!.scaffoldBackgroundColor, Colors.black);
         expect(darkTheme!.canvasColor, Colors.black);
+        expect(darkTheme!.colorScheme.surfaceContainerLowest, Colors.black);
+        expect(
+          darkTheme!.colorScheme.surfaceContainerHighest.computeLuminance(),
+          lessThan(0.01),
+        );
 
         await tester.runAsync(() => saveAccentColor(null));
         expect(appearance.pureBlackDarkMode, isTrue);
         expect(darkTheme!.scaffoldBackgroundColor, Colors.black);
+        expect(darkTheme!.colorScheme.surfaceContainerLowest, Colors.black);
 
         // Reloading from storage restores pureBlackDarkMode.
         await tester.runAsync(() => initTheme());
@@ -652,6 +699,82 @@ void main() {
         await saveAccentColor(null);
         await initTheme();
       });
+    },
+  );
+
+  testWidgets(
+    'all five built-in presets expose non-flat surfaceContainer and container tokens with WCAG AA contrast',
+    (tester) async {
+      for (final entry in const <({String light, String dark})>[
+        (light: '', dark: ''),
+        (light: 'origin', dark: 'dark'),
+        (light: 'pink', dark: 'dark'),
+      ]) {
+        await tester.runAsync(() async {
+          await writeProperty('theme.light', entry.light);
+          await writeProperty('theme.dark', entry.dark);
+          await savePureBlackDarkMode(false);
+          await saveAccentColor(null);
+          await initTheme();
+        });
+
+        for (final theme in <ThemeData>[lightTheme!, darkTheme!]) {
+          final cs = theme.colorScheme;
+          expect(theme.useMaterial3, isFalse);
+
+          final tiers = <Color>[
+            cs.surfaceContainerLowest,
+            cs.surfaceContainerLow,
+            cs.surfaceContainer,
+            cs.surfaceContainerHigh,
+            cs.surfaceContainerHighest,
+          ];
+          expect(
+            tiers.toSet().length,
+            5,
+            reason:
+                'surfaceContainer* tiers must be distinct for ${entry.light}/${entry.dark} (${theme.brightness})',
+          );
+          if (theme.brightness == Brightness.light) {
+            expect(
+              cs.surfaceContainerLowest.computeLuminance(),
+              greaterThan(cs.surfaceContainerHighest.computeLuminance()),
+            );
+          } else {
+            expect(
+              cs.surfaceContainerLowest.computeLuminance(),
+              lessThan(cs.surfaceContainerHighest.computeLuminance()),
+            );
+          }
+
+          expect(
+            contrastRatio(cs.primaryContainer, cs.onPrimaryContainer),
+            greaterThanOrEqualTo(4.5),
+            reason:
+                'primaryContainer contrast too low for ${entry.light}/${entry.dark} (${theme.brightness})',
+          );
+          expect(
+            contrastRatio(cs.secondaryContainer, cs.onSecondaryContainer),
+            greaterThanOrEqualTo(4.5),
+            reason:
+                'secondaryContainer contrast too low for ${entry.light}/${entry.dark} (${theme.brightness})',
+          );
+          for (final tier in tiers) {
+            expect(
+              contrastRatio(tier, cs.onSurface),
+              greaterThanOrEqualTo(4.5),
+              reason:
+                  'onSurface contrast too low on $tier for ${entry.light}/${entry.dark} (${theme.brightness})',
+            );
+            expect(
+              contrastRatio(tier, cs.onSurfaceVariant),
+              greaterThanOrEqualTo(4.5),
+              reason:
+                  'onSurfaceVariant contrast too low on $tier for ${entry.light}/${entry.dark} (${theme.brightness})',
+            );
+          }
+        }
+      }
     },
   );
 }

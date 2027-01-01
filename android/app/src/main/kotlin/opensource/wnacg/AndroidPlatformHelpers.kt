@@ -38,6 +38,28 @@ internal object AndroidPlatformHelpers {
         return if (showInCutout) shortEdgesMode else neverMode
     }
 
+    internal data class WindowPrivacyPolicy(
+        val setFlagSecure: Boolean,
+        val recentsScreenshotEnabled: Boolean?,
+    )
+
+    fun resolveWindowPrivacyPolicy(
+        sdkInt: Int,
+        hideRecents: Boolean,
+        blockScreenshots: Boolean,
+    ): WindowPrivacyPolicy {
+        if (sdkInt >= 33) {
+            return WindowPrivacyPolicy(
+                setFlagSecure = blockScreenshots,
+                recentsScreenshotEnabled = !(hideRecents || blockScreenshots),
+            )
+        }
+        return WindowPrivacyPolicy(
+            setFlagSecure = hideRecents || blockScreenshots,
+            recentsScreenshotEnabled = null,
+        )
+    }
+
     internal data class StorageVolumeCandidate(
         val canonicalPath: String,
         val isInternal: Boolean,

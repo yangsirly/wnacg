@@ -12,6 +12,7 @@ import 'package:wnacg/lab/recommend/folder_tag_checkpoint.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'basic/commons.dart';
+import 'configs/privacy_shield.dart';
 import 'configs/themes.dart';
 import 'screens/init_screen.dart';
 
@@ -117,33 +118,60 @@ Future<void> _restoreDesktopWindow({required bool loadSavedBounds}) async {
 class MyApp extends StatefulWidget {
   final bool manageDesktopWindow;
   final Future<void> Function()? ensureStorage;
+  final Widget? homeOverride;
 
-  const MyApp({super.key, this.manageDesktopWindow = true, this.ensureStorage});
+  const MyApp({
+    super.key,
+    this.manageDesktopWindow = true,
+    this.ensureStorage,
+    this.homeOverride,
+  });
 
   @override
   State<StatefulWidget> createState() => _MyAppState();
 }
 
-class _MyAppState extends State<MyApp> with WindowListener {
+class _MyAppState extends State<MyApp>
+    with WindowListener, WidgetsBindingObserver {
+  bool _appObscured = false;
+
   bool get _shouldManageWindow =>
       widget.manageDesktopWindow && _isDesktopPlatform;
 
   @override
   void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
     themeEvent.addListener(_setState);
+    privacyShieldState.addListener(_setState);
     if (_shouldManageWindow) {
       windowManager.addListener(this);
     }
-    super.initState();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     themeEvent.removeListener(_setState);
+    privacyShieldState.removeListener(_setState);
     if (_shouldManageWindow) {
       windowManager.removeListener(this);
     }
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final shouldObscure = switch (state) {
+      AppLifecycleState.inactive ||
+      AppLifecycleState.hidden ||
+      AppLifecycleState.paused => true,
+      AppLifecycleState.resumed => false,
+      AppLifecycleState.detached => _appObscured,
+    };
+    if (shouldObscure != _appObscured && mounted) {
+      setState(() => _appObscured = shouldObscure);
+    }
   }
 
   void _setState() {
@@ -202,7 +230,24 @@ class _MyAppState extends State<MyApp> with WindowListener {
       themeMode: themeMode,
       theme: lightTheme,
       darkTheme: darkTheme,
-      home: InitScreen(ensureStorage: widget.ensureStorage),
+      builder: (BuildContext context, Widget? child) {
+        final content = child ?? const SizedBox.shrink();
+        final showShield =
+            _appObscured && privacyShieldState.value.backgroundBlurEnabled;
+        return Stack(
+          fit: StackFit.expand,
+          children: <Widget>[
+            content,
+            PrivacyShieldOverlay(
+              visible: showShield,
+              reduceMotion: appShouldReduceMotion(context),
+            ),
+          ],
+        );
+      },
+      home:
+          widget.homeOverride ??
+          InitScreen(ensureStorage: widget.ensureStorage),
     );
   }
 }

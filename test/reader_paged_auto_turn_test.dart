@@ -4,6 +4,7 @@ import 'dart:typed_data' show Uint8List;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_styled_toast/flutter_styled_toast.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/testing.dart';
 import 'package:path/path.dart' as p;
@@ -101,6 +102,7 @@ void main() {
   Future<void> initConfigs({
     ReaderType readerType = ReaderType.gallery,
     ReaderDirection direction = ReaderDirection.leftToRight,
+    ReaderControllerType controllerType = ReaderControllerType.touchOnce,
     bool noAnime = true,
   }) async {
     await methods.saveProperty(
@@ -110,7 +112,7 @@ void main() {
     await methods.saveProperty(k: 'readerDirection', v: direction.toString());
     await methods.saveProperty(
       k: 'reader_controller_type',
-      v: ReaderControllerType.touchOnce.toString(),
+      v: controllerType.toString(),
     );
     await methods.saveProperty(
       k: 'reader_slider_position',
@@ -146,6 +148,7 @@ void main() {
   }
 
   Future<void> unmountAndFlush(WidgetTester tester) async {
+    ToastManager().dismissAll(showAnim: false);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
     await tester.runAsync(
@@ -314,9 +317,12 @@ void main() {
         await tester.pump(const Duration(milliseconds: 50));
         expect(find.textContaining('2 / 4'), findsWidgets);
 
-        // Touching the viewport pauses auto-turn WITHOUT opening hidden toolbar.
+        // Touching the viewport pauses auto-turn WITHOUT opening hidden toolbar
+        // and shows a brief pause toast.
         await tester.tapAt(const Offset(200, 300));
-        await tester.pump(const Duration(milliseconds: 350));
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('已暂停自动翻页'), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 250));
         expect(autoBtn, findsNothing);
 
         // After another 4s, page must remain at 2 / 4 (paused).
@@ -450,6 +456,227 @@ void main() {
           maxScrolls: 20,
         );
         expect(sliderFinder, findsOneWidget);
+
+        await unmountAndFlush(tester);
+      },
+    );
+
+    testWidgets(
+      'chapter-end disables auto-turn switch with inline hint, and fullscreen pill shows active auto-turn badge even when all other indicators are off',
+      (tester) async {
+        final root = await createTempRoot(tester, 'pill_and_end_');
+        final pages = List<ComicPage>.generate(
+          3,
+          (i) => ComicPage(
+            caption: '${i + 1}.png',
+            url: 'https://img4.wnimg2.cfd/data/pat3/p_$i.png',
+          ),
+        );
+        final png = encodeSolidRgbaPng(
+          width: 100,
+          height: 160,
+          r: 70,
+          g: 95,
+          b: 130,
+        );
+
+        await tester.runAsync(() async {
+          await initStorage(root: root.path);
+          await initConfigs(readerType: ReaderType.gallery);
+          await setFullScreenShowPageNumber(false);
+          await setFullScreenShowClock(false);
+          await setFullScreenShowBattery(false);
+          await commitPagedAutoTurnInterval(5);
+          for (final page in pages) {
+            await seedDiskCacheImage(
+              url: page.url,
+              pngBytes: png,
+              width: 100,
+              height: 160,
+            );
+          }
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData.dark().copyWith(platform: TargetPlatform.android),
+            home: ComicReaderScreen(
+              comic: const ComicSimple(
+                id: 96103,
+                cover: 'https://img4.wnimg2.cfd/data/pat3/c.png',
+                title: '全屏状态胶囊与章末禁用测试',
+                favouriteId: 0,
+              ),
+              initRank: 0,
+              loadResult: () async => ComicPagesResult(pages: pages),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final autoBtn = find.byKey(
+          const ValueKey<String>('reader_bottom_autoscroll_button'),
+        );
+        final pillFinder = find.byKey(
+          const ValueKey<String>('reader_fullscreen_status_pill'),
+        );
+
+        // Enable auto-turn -> enters fullscreen and shows status pill with badge
+        // despite page, clock, and battery indicators all being disabled.
+        await tester.tap(autoBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('reader_quick_autoscroll_switch')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(pillFinder, findsOneWidget);
+        final pillText = tester
+            .widget<Text>(
+              find.descendant(of: pillFinder, matching: find.byType(Text)),
+            )
+            .data!;
+        expect(pillText, '自动翻页 5秒');
+
+        // Advance to chapter end (page 3 / 3) -> auto-turn stops and pill hides.
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(pillFinder, findsNothing);
+
+        // Tap once to open toolbar (no pause toast because auto-turn already ended).
+        await tester.tapAt(const Offset(200, 300));
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.pumpAndSettle();
+        expect(find.text('已暂停自动翻页'), findsNothing);
+        expect(autoBtn, findsOneWidget);
+
+        // Open sheet at chapter end -> switch is disabled and inline notice is shown.
+        await tester.tap(autoBtn);
+        await tester.pumpAndSettle();
+
+        final switchWidget = tester.widget<Switch>(
+          find.byKey(const ValueKey<String>('reader_quick_autoscroll_switch')),
+        );
+        expect(switchWidget.value, isFalse);
+        expect(switchWidget.onChanged, isNull);
+        expect(
+          find.byKey(
+            const ValueKey<String>('reader_quick_autoscroll_chapter_end_hint'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('已到本章末尾，无法开启'), findsOneWidget);
+
+        await unmountAndFlush(tester);
+      },
+    );
+
+    testWidgets(
+      'threeArea mode consumes tap toolbar suppression on next/prev page-turn taps so subsequent center tap opens toolbar',
+      (tester) async {
+        final root = await createTempRoot(tester, 'three_area_');
+        final pages = List<ComicPage>.generate(
+          4,
+          (i) => ComicPage(
+            caption: '${i + 1}.png',
+            url: 'https://img4.wnimg2.cfd/data/pat4/p_$i.png',
+          ),
+        );
+        final png = encodeSolidRgbaPng(
+          width: 100,
+          height: 160,
+          r: 90,
+          g: 110,
+          b: 140,
+        );
+
+        await tester.runAsync(() async {
+          await initStorage(root: root.path);
+          await initConfigs(
+            readerType: ReaderType.gallery,
+            controllerType: ReaderControllerType.threeArea,
+          );
+          await commitPagedAutoTurnInterval(5);
+          for (final page in pages) {
+            await seedDiskCacheImage(
+              url: page.url,
+              pngBytes: png,
+              width: 100,
+              height: 160,
+            );
+          }
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData.dark().copyWith(platform: TargetPlatform.android),
+            home: ComicReaderScreen(
+              comic: const ComicSimple(
+                id: 96104,
+                cover: 'https://img4.wnimg2.cfd/data/pat4/c.png',
+                title: '三区点按暂停翻页测试',
+                favouriteId: 0,
+              ),
+              initRank: 0,
+              loadResult: () async => ComicPagesResult(pages: pages),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final autoBtn = find.byKey(
+          const ValueKey<String>('reader_bottom_autoscroll_button'),
+        );
+        final size = tester.getSize(find.byType(ComicReaderScreen));
+
+        // Start auto-turn -> enters fullscreen on page 1 / 4.
+        await tester.tap(autoBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('reader_quick_autoscroll_switch')),
+        );
+        await tester.pumpAndSettle();
+        expect(autoBtn, findsNothing);
+        expect(find.textContaining('1 / 4'), findsWidgets);
+
+        // Tap right edge (next page zone) while auto-turn is running:
+        // pauses auto-turn with toast, advances to page 2 / 4, and clears suppression.
+        await tester.tapAt(Offset(size.width * 0.9, size.height * 0.5));
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('已暂停自动翻页'), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.textContaining('2 / 4'), findsWidgets);
+        expect(autoBtn, findsNothing);
+
+        // Immediately tap center (menu zone): toolbar must open on the FIRST tap
+        // because the next-page tap consumed _suppressNextTapToolbarOpen.
+        await tester.tapAt(Offset(size.width * 0.5, size.height * 0.5));
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.pumpAndSettle();
+        expect(autoBtn, findsOneWidget);
+
+        // Restart auto-turn on page 2 / 4 and verify prev-page tap also clears suppression.
+        await tester.tap(autoBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('reader_quick_autoscroll_switch')),
+        );
+        await tester.pumpAndSettle();
+        expect(autoBtn, findsNothing);
+
+        await tester.tapAt(Offset(size.width * 0.1, size.height * 0.5));
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('已暂停自动翻页'), findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.textContaining('1 / 4'), findsWidgets);
+        expect(autoBtn, findsNothing);
+
+        await tester.tapAt(Offset(size.width * 0.5, size.height * 0.5));
+        await tester.pump(const Duration(milliseconds: 350));
+        await tester.pumpAndSettle();
+        expect(autoBtn, findsOneWidget);
 
         await unmountAndFlush(tester);
       },

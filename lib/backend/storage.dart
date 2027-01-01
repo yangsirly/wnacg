@@ -650,9 +650,9 @@ Future<Map<String, String>> readBackupProperties(Set<String> keys) async {
       continue;
     }
     final existing = result[key];
-    if (existing == null || existing.trim().isEmpty) {
-      continue;
-    }
+    // An explicit empty value records a clear. Only a missing property may
+    // be reconstructed from the same scope's migrated rows.
+    if (existing != null && existing.trim().isEmpty) continue;
     final merged = await _mergeSqliteFeedbackIntoBackupJson(
       database,
       existing,
@@ -2139,7 +2139,7 @@ Future<void> deleteRecommendFolderSnapshotsForScope(String accountScope) {
 
 Future<String?> _mergeSqliteFeedbackIntoBackupJson(
   DatabaseExecutor database,
-  String rawJson, {
+  String? rawJson, {
   required String accountScope,
 }) async {
   final flagRows = await database.query(
@@ -2155,7 +2155,7 @@ Future<String?> _mergeSqliteFeedbackIntoBackupJson(
   }
   final Object? decoded;
   try {
-    decoded = jsonDecode(rawJson);
+    decoded = rawJson == null ? <String, dynamic>{} : jsonDecode(rawJson);
   } catch (_) {
     return null;
   }
@@ -2198,6 +2198,27 @@ Future<String?> _mergeSqliteFeedbackIntoBackupJson(
       'tags': decodedTags,
       if (updatedAt > 0) 'at': updatedAt,
     };
+  }
+  if (rawJson == null) {
+    if (byStyle.isEmpty) return null;
+    // Do not infer opt-in, ownership across accounts, or override deletions.
+    final markers = await readProperties({
+      'recommend_tombstones_v1_$accountScope',
+    });
+    if (markers.values.any((value) => value.trim().isNotEmpty)) return null;
+    return jsonEncode({
+      'v': 2,
+      'enabled': false,
+      'activeStyleId': 'default',
+      'styles': [
+        for (final id in {'default', ...byStyle.keys})
+          {
+            'id': id,
+            'name': id == 'default' ? '综合' : id,
+            'feedback': ?byStyle[id],
+          },
+      ],
+    });
   }
   final version = decoded['v'];
   if (version == 1) {

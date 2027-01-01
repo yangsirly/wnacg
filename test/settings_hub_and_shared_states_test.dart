@@ -28,6 +28,7 @@ import 'package:wnacg/configs/reader_type.dart';
 import 'package:wnacg/configs/reader_wide_page.dart';
 import 'package:wnacg/configs/show_viewed_mark.dart';
 import 'package:wnacg/configs/themes.dart';
+import 'package:wnacg/screens/components/skeleton_loader.dart';
 import 'package:wnacg/configs/two_page_single_cover.dart';
 import 'package:wnacg/configs/versions.dart';
 import 'package:wnacg/configs/view_log_clean.dart';
@@ -348,7 +349,7 @@ void main() {
   );
 
   testWidgets(
-    'HomeScreen renders ContentLoading while loading, shows classified 500 copy, and preserves 首页加载失败 on unclassified errors',
+    'HomeScreen renders HomeScreenSkeleton while loading, shows classified 500 copy, and preserves 首页加载失败 on unclassified errors',
     (tester) async {
       site.setSiteHttpClient(
         MockClient((request) async {
@@ -360,8 +361,8 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(theme: darkTheme, home: const HomeScreen()),
       );
-      // Initial loading state uses shared ContentLoading.
-      expect(find.byType(ContentLoading), findsOneWidget);
+      // Initial loading state uses layout-matched HomeScreenSkeleton.
+      expect(find.byType(HomeScreenSkeleton), findsOneWidget);
 
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 80)),

@@ -50,6 +50,69 @@ class AndroidPlatformHelpersTest {
     }
 
     @Test
+    fun resolveWindowPrivacyPolicy_handlesApi33AndLegacyAndroid() {
+        // Android 13+ (API 33+): background blur hides Recents without FLAG_SECURE.
+        assertEquals(
+            AndroidPlatformHelpers.WindowPrivacyPolicy(
+                setFlagSecure = false,
+                recentsScreenshotEnabled = false,
+            ),
+            AndroidPlatformHelpers.resolveWindowPrivacyPolicy(
+                sdkInt = 33,
+                hideRecents = true,
+                blockScreenshots = false,
+            ),
+        )
+        // Android 13+: strict screenshot blocking sets FLAG_SECURE and disables Recents snapshots.
+        assertEquals(
+            AndroidPlatformHelpers.WindowPrivacyPolicy(
+                setFlagSecure = true,
+                recentsScreenshotEnabled = false,
+            ),
+            AndroidPlatformHelpers.resolveWindowPrivacyPolicy(
+                sdkInt = 34,
+                hideRecents = false,
+                blockScreenshots = true,
+            ),
+        )
+        // Android 13+: both disabled clears FLAG_SECURE and re-enables Recents snapshots.
+        assertEquals(
+            AndroidPlatformHelpers.WindowPrivacyPolicy(
+                setFlagSecure = false,
+                recentsScreenshotEnabled = true,
+            ),
+            AndroidPlatformHelpers.resolveWindowPrivacyPolicy(
+                sdkInt = 33,
+                hideRecents = false,
+                blockScreenshots = false,
+            ),
+        )
+        // Below Android 13 (API 32): either toggle falls back to FLAG_SECURE.
+        assertEquals(
+            AndroidPlatformHelpers.WindowPrivacyPolicy(
+                setFlagSecure = true,
+                recentsScreenshotEnabled = null,
+            ),
+            AndroidPlatformHelpers.resolveWindowPrivacyPolicy(
+                sdkInt = 32,
+                hideRecents = true,
+                blockScreenshots = false,
+            ),
+        )
+        assertEquals(
+            AndroidPlatformHelpers.WindowPrivacyPolicy(
+                setFlagSecure = false,
+                recentsScreenshotEnabled = null,
+            ),
+            AndroidPlatformHelpers.resolveWindowPrivacyPolicy(
+                sdkInt = 32,
+                hideRecents = false,
+                blockScreenshots = false,
+            ),
+        )
+    }
+
+    @Test
     fun buildDownloadVolumeMaps_deduplicatesFiltersUnmountedAndLabelsVolumes() {
         val maps = AndroidPlatformHelpers.buildDownloadVolumeMaps(
             listOf(

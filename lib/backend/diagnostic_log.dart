@@ -156,12 +156,6 @@ class DiagnosticLogStore {
   List<String> get entriesSnapshot =>
       List<String>.unmodifiable(<String>[..._entries, ..._preStorageBuffer]);
 
-  String? get logFilePath {
-    final dir = _attachedDir;
-    if (dir == null) return null;
-    return p.join(dir.path, diagnosticLogFileName);
-  }
-
   /// Formats and records an error synchronously in memory, buffering until
   /// storage is ready or scheduling an async bounded disk write once attached.
   void recordError(

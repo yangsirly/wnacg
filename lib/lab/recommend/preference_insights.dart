@@ -55,12 +55,6 @@ class HiddenWorkLocalInfo {
   const HiddenWorkLocalInfo({this.title = '', this.cover = ''});
 }
 
-typedef HiddenWorkLocalInfoLoader =
-    Future<Map<int, HiddenWorkLocalInfo>> Function(
-      String origin,
-      List<int> ids,
-    );
-
 /// SELECT-only bounded local lookup across `view_log` and `downloads`.
 /// Zero network requests; fails open to an empty map on any DB error.
 Future<Map<int, HiddenWorkLocalInfo>> _readHiddenWorkLocalInfoBatch(
@@ -628,7 +622,6 @@ class PreferenceInsightsScreen extends StatelessWidget {
   final DiscoveryStateStore? discoveryStateStore;
   final DiscoverFilterMetadataIndex? metadataIndexForTest;
   final String Function()? originProviderForTest;
-  final HiddenWorkLocalInfoLoader? localWorkInfoLoaderForTest;
 
   const PreferenceInsightsScreen({
     super.key,
@@ -636,7 +629,6 @@ class PreferenceInsightsScreen extends StatelessWidget {
     this.discoveryStateStore,
     this.metadataIndexForTest,
     this.originProviderForTest,
-    this.localWorkInfoLoaderForTest,
   });
 
   @override
@@ -647,7 +639,6 @@ class PreferenceInsightsScreen extends StatelessWidget {
       discoveryStateStore: discoveryStateStore,
       metadataIndexForTest: metadataIndexForTest,
       originProviderForTest: originProviderForTest,
-      localWorkInfoLoaderForTest: localWorkInfoLoaderForTest,
     );
   }
 }
@@ -657,7 +648,6 @@ class _PreferenceInsightsBody extends StatefulWidget {
   final DiscoveryStateStore? discoveryStateStore;
   final DiscoverFilterMetadataIndex? metadataIndexForTest;
   final String Function()? originProviderForTest;
-  final HiddenWorkLocalInfoLoader? localWorkInfoLoaderForTest;
 
   const _PreferenceInsightsBody({
     super.key,
@@ -665,7 +655,6 @@ class _PreferenceInsightsBody extends StatefulWidget {
     this.discoveryStateStore,
     this.metadataIndexForTest,
     this.originProviderForTest,
-    this.localWorkInfoLoaderForTest,
   });
 
   @override
@@ -750,10 +739,11 @@ class _PreferenceInsightsBodyState extends State<_PreferenceInsightsBody>
     }
     final origin = widget.originProviderForTest?.call() ?? host_config.host;
     final normalizedOrigin = normalizeDiscoverOrigin(origin);
-    final loader =
-        widget.localWorkInfoLoaderForTest ?? _readHiddenWorkLocalInfoBatch;
     try {
-      final loaded = await loader(normalizedOrigin, dismissedOrder);
+      final loaded = await _readHiddenWorkLocalInfoBatch(
+        normalizedOrigin,
+        dismissedOrder,
+      );
       if (!mounted || gen != _hiddenLocalInfoGen) {
         return;
       }

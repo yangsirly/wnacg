@@ -4,6 +4,7 @@ import 'dart:typed_data' show Uint8List;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_styled_toast/flutter_styled_toast.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/testing.dart';
 import 'package:path/path.dart' as p;
@@ -35,6 +36,7 @@ import 'package:wnacg/configs/webtoon_reading_options.dart';
 import 'package:wnacg/configs/webtoon_scroll_mode.dart';
 import 'package:wnacg/screens/comic_reader_screen.dart';
 import 'package:wnacg/screens/components/images.dart';
+import 'package:wnacg/screens/components/reader_dark_sheet.dart';
 
 import '../tool/synthetic_png.dart';
 
@@ -140,6 +142,7 @@ void main() {
   }
 
   Future<void> unmountAndFlush(WidgetTester tester) async {
+    ToastManager().dismissAll(showAnim: false);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
     await tester.runAsync(
@@ -301,29 +304,26 @@ void main() {
           find.byKey(const ValueKey<String>('reader_quick_autoscroll_sheet')),
           findsOneWidget,
         );
+        expect(find.byType(ReaderDarkSheetChrome), findsOneWidget);
         expect(find.text('自动滚动'), findsOneWidget);
         expect(find.text('1.0x 标准'), findsOneWidget);
         expect(find.textContaining('dp/s'), findsNothing);
         expect(find.text('轻触画面或切到后台时立即暂停'), findsOneWidget);
 
-        // Turn ON auto-scroll switch.
+        // Turn ON auto-scroll switch -> dismisses sheet and enters fullscreen immediately.
         await tester.tap(
           find.byKey(const ValueKey<String>('reader_quick_autoscroll_switch')),
         );
         await tester.pump();
-        // Close sheet by tapping barrier above it without pumpAndSettle() so
-        // auto-scroll stays active and does not scroll all the way to the end.
-        await tester.tapAt(const Offset(20, 80));
         await tester.pump(const Duration(milliseconds: 300));
+        expect(
+          find.byKey(const ValueKey<String>('reader_quick_autoscroll_sheet')),
+          findsNothing,
+        );
+        expect(autoScrollBtn, findsNothing);
 
-        // Enter fullscreen so toolbar is hidden, then verify auto-scroll advances
-        // without opening the hidden toolbar.
         final scrollables = find.byType(Scrollable);
         expect(scrollables, findsWidgets);
-
-        await tester.tap(find.byIcon(Icons.fullscreen));
-        await tester.pump();
-        expect(autoScrollBtn, findsNothing);
 
         // Pump several frames (16ms each) -> auto-scroll advances silently,
         // toolbar stays hidden.
@@ -332,10 +332,13 @@ void main() {
         }
         expect(autoScrollBtn, findsNothing);
 
-        // Touching the reading area pauses auto-scroll immediately.
+        // Touching the reading area pauses auto-scroll immediately and shows toast.
         final gesture = await tester.startGesture(const Offset(200, 300));
         await tester.pump();
         await gesture.up();
+        await tester.pump();
+        expect(find.text('已暂停自动滚动'), findsOneWidget);
+        await tester.pump(const Duration(seconds: 2));
         await tester.pumpAndSettle();
 
         // Ensure toolbar is visible (in controller mode, tap fullscreen_exit)
@@ -346,16 +349,18 @@ void main() {
         }
         expect(find.byIcon(Icons.play_circle_outline), findsOneWidget);
 
-        // Restart auto-scroll and verify background lifecycle pauses it.
+        // Restart auto-scroll -> enters fullscreen; exit fullscreen via button
+        // to inspect toolbar icon, then verify background lifecycle pauses it.
         await tester.tap(autoScrollBtn);
         await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(const ValueKey<String>('reader_quick_autoscroll_switch')),
         );
         await tester.pump();
-        await tester.tapAt(const Offset(20, 80));
-        await tester.pump(const Duration(milliseconds: 200));
-        await tester.pump(const Duration(milliseconds: 200));
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(autoScrollBtn, findsNothing);
+        await tester.tap(find.byIcon(Icons.fullscreen_exit));
+        await tester.pump();
         expect(
           find.descendant(
             of: autoScrollBtn,
@@ -385,9 +390,9 @@ void main() {
           find.byKey(const ValueKey<String>('reader_quick_autoscroll_switch')),
         );
         await tester.pump();
-        await tester.tapAt(const Offset(20, 80));
-        await tester.pump(const Duration(milliseconds: 200));
-        await tester.pump(const Duration(milliseconds: 200));
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.tap(find.byIcon(Icons.fullscreen_exit));
+        await tester.pump();
         expect(
           find.descendant(
             of: autoScrollBtn,
@@ -494,9 +499,7 @@ void main() {
           find.byKey(const ValueKey<String>('reader_quick_autoscroll_switch')),
         );
         await tester.pump();
-        await tester.tapAt(const Offset(20, 80));
-        // Dismiss modal sheet without pumpAndSettle() so auto-scroll does not
-        // advance all the way to maxScrollExtent before we measure startPixels.
+        // Sheet dismisses automatically and enters fullscreen.
         await tester.pump(const Duration(milliseconds: 100));
         await tester.pump(const Duration(milliseconds: 100));
 
@@ -558,6 +561,137 @@ void main() {
         await tester.pumpAndSettle();
         expect(autoScrollBtn, findsOneWidget);
         expect(find.byTooltip('自动翻页'), findsOneWidget);
+
+        await unmountAndFlush(tester);
+      },
+    );
+
+    testWidgets(
+      'fullscreen status pill shows active WebToon auto-scroll badge with all other indicators off, manual off emits no toast, and chapter-end disables switch with inline hint',
+      (tester) async {
+        final root = await createTempRoot(tester, 'pill_and_end_');
+        final pages = List<ComicPage>.generate(
+          6,
+          (i) => ComicPage(
+            caption: '${i + 1}.png',
+            url: 'https://img4.wnimg2.cfd/data/as/pe_$i.png',
+          ),
+        );
+        final png = encodeSolidRgbaPng(
+          width: 100,
+          height: 220,
+          r: 45,
+          g: 75,
+          b: 110,
+        );
+
+        await tester.runAsync(() async {
+          await initStorage(root: root.path);
+          await initConfigs(readerType: ReaderType.webtoon, noAnime: false);
+          await setFullScreenShowPageNumber(false);
+          await setFullScreenShowClock(false);
+          await setFullScreenShowBattery(false);
+          await commitWebToonAutoScrollSpeed(80);
+          for (final page in pages) {
+            await seedDiskCacheImage(
+              url: page.url,
+              pngBytes: png,
+              width: 100,
+              height: 220,
+            );
+          }
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: ThemeData.dark().copyWith(platform: TargetPlatform.android),
+            home: ComicReaderScreen(
+              comic: const ComicSimple(
+                id: 95104,
+                cover: 'https://img4.wnimg2.cfd/data/as/c4.png',
+                title: '自动滚动状态与末尾测试',
+                favouriteId: 0,
+              ),
+              initRank: 0,
+              loadResult: () async => ComicPagesResult(pages: pages),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final autoScrollBtn = find.byKey(
+          const ValueKey<String>('reader_bottom_autoscroll_button'),
+        );
+        final pillFinder = find.byKey(
+          const ValueKey<String>('reader_fullscreen_status_pill'),
+        );
+
+        // Open sheet and turn on auto-scroll -> enters fullscreen and shows pill
+        // even though page, clock, and battery indicators are all disabled.
+        await tester.tap(autoScrollBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey<String>('reader_quick_autoscroll_switch')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+
+        expect(pillFinder, findsOneWidget);
+        final pillText = tester
+            .widget<Text>(
+              find.descendant(of: pillFinder, matching: find.byType(Text)),
+            )
+            .data!;
+        expect(pillText, contains('自动滚动'));
+        expect(pillText, contains('1.0x'));
+
+        // Exit fullscreen via controller button, long-press auto-scroll button
+        // to open the sheet while active, and manually turn OFF inside the sheet
+        // -> must NOT trigger a pause toast.
+        await tester.tap(find.byIcon(Icons.fullscreen_exit));
+        await tester.pump();
+        await tester.longPress(autoScrollBtn);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.tap(
+          find.byKey(const ValueKey<String>('reader_quick_autoscroll_switch')),
+        );
+        await tester.pump();
+        expect(find.text('已暂停自动滚动'), findsNothing);
+        await tester.tapAt(const Offset(20, 40));
+        await tester.pumpAndSettle();
+
+        // Touching the viewport when already off must NOT trigger a pause toast.
+        final idleGesture = await tester.startGesture(const Offset(200, 300));
+        await tester.pump();
+        await idleGesture.up();
+        await tester.pump();
+        expect(find.text('已暂停自动滚动'), findsNothing);
+
+        // Scroll to the very end of the chapter and open the sheet.
+        final primaryScrollable = tester
+            .stateList<ScrollableState>(find.byType(Scrollable))
+            .firstWhere((s) => s.position.maxScrollExtent > 0);
+        primaryScrollable.position.jumpTo(
+          primaryScrollable.position.maxScrollExtent,
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(autoScrollBtn);
+        await tester.pumpAndSettle();
+
+        final switchWidget = tester.widget<Switch>(
+          find.byKey(const ValueKey<String>('reader_quick_autoscroll_switch')),
+        );
+        expect(switchWidget.value, isFalse);
+        expect(switchWidget.onChanged, isNull);
+        expect(
+          find.byKey(
+            const ValueKey<String>('reader_quick_autoscroll_chapter_end_hint'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('已到本章末尾，无法开启'), findsOneWidget);
 
         await unmountAndFlush(tester);
       },

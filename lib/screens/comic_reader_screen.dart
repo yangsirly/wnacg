@@ -32,9 +32,12 @@ import 'package:wnacg/configs/host.dart' as host_config;
 import 'package:wnacg/basic/entities.dart';
 import 'package:wnacg/basic/translation_visibility.dart';
 import 'package:wnacg/lab/recommend/comic_tag_cache.dart';
+
 import '../../basic/methods.dart';
+
 import 'package:wnacg/configs/content_convert.dart';
 import 'package:wnacg/configs/feed_network.dart';
+
 import '../../configs/reader_background.dart';
 import '../../configs/reader_chapter_transition.dart';
 import '../configs/comic_reader_override.dart';
@@ -68,6 +71,7 @@ import '../configs/no_reader_anime.dart';
 import '../configs/themes.dart' show appShouldReduceMotion;
 import '../configs/volume_controller.dart';
 import './components/content_error.dart';
+
 import 'package:photo_view/photo_view.dart';
 import 'package:photo_view/photo_view_gallery.dart';
 import 'package:zoomable_positioned_list/zoomable_positioned_list.dart'
@@ -1042,6 +1046,7 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
   late final ValueNotifier<int> _sliderNotifier;
   final ReaderPreviewGate _previewGate = ReaderPreviewGate();
   bool _settingsOpen = false;
+  bool _autoAdvanceSheetOpen = false;
   zoomable.ItemPositionsListener? _positionItems;
   zoomable.ScrollOffsetController? _positionScroll;
   List<ValueNotifier<Size?>>? _positionSizes;
@@ -1065,7 +1070,41 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
 
   ValueListenable<bool>? get _autoScrollActiveListenable => null;
 
+  Listenable? get _autoAdvancePaceListenable => null;
+
+  String? get _autoAdvanceStatusBadge => null;
+
   bool get _isAutoScrollTickApplying => false;
+
+  Widget _buildAutoAdvanceChapterEndNotice() {
+    return Container(
+      key: const ValueKey<String>('reader_quick_autoscroll_chapter_end_hint'),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFB955).withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: const Color(0xFFFFB955).withValues(alpha: 0.20),
+        ),
+      ),
+      child: const Row(
+        children: [
+          Icon(Icons.info_outline, size: 16, color: Color(0xFFFFB955)),
+          SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '已到本章末尾，无法开启',
+              style: TextStyle(
+                color: Color(0xFFFFB955),
+                fontSize: 13,
+                height: 1.35,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
   String get _autoScrollLabel => '自动滚动';
 
@@ -1089,6 +1128,186 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
   void _pauseWebToonAutoScroll() {}
 
   Future<void> _onOpenAutoScrollSheet() async {}
+
+  Future<void> _showAutoAdvanceQuickSheet({
+    required ValueListenable<bool> activeListenable,
+    required String title,
+    required bool Function() atChapterEnd,
+    required double Function() currentValue,
+    required String Function(double value) formatValueLabel,
+    required Key valueLabelKey,
+    required double min,
+    required double max,
+    required int divisions,
+    required String minLabel,
+    required String maxLabel,
+    required ValueChanged<double> onSliderChanged,
+    required Future<void> Function(double value) onSliderChangeEnd,
+    required void Function(
+      bool enabled,
+      BuildContext sheetContext,
+      StateSetter setSheetState,
+    )
+    onToggle,
+    Widget Function(
+      BuildContext context,
+      StateSetter setSheetState,
+      double value,
+    )?
+    extraBodyBuilder,
+    required String footerHint,
+  }) async {
+    if (_settingsOpen || !mounted) return;
+    _pressZoomController.cancel(immediate: true);
+    _settingsOpen = true;
+    _autoAdvanceSheetOpen = true;
+    try {
+      await showReaderDarkBottomSheet<void>(
+        context: context,
+        builder: (BuildContext sheetContext) {
+          final sheetTheme = buildReaderDarkSheetTheme(Theme.of(sheetContext));
+          return ReaderDarkSheetChrome(
+            child: StatefulBuilder(
+              builder: (BuildContext context, StateSetter setSheetState) {
+                return ValueListenableBuilder<bool>(
+                  valueListenable: activeListenable,
+                  builder: (BuildContext context, bool active, Widget? _) {
+                    final value = currentValue();
+                    final disableToggle = !active && atChapterEnd();
+                    return Padding(
+                      key: const ValueKey<String>(
+                        'reader_quick_autoscroll_sheet',
+                      ),
+                      padding: const EdgeInsets.fromLTRB(20, 4, 20, 18),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                active
+                                    ? Icons.pause_circle_filled
+                                    : Icons.play_circle_outline,
+                                color: active
+                                    ? sheetTheme.colorScheme.primary
+                                    : Colors.white,
+                                size: 22,
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                title,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const Spacer(),
+                              Text(
+                                formatValueLabel(value),
+                                key: valueLabelKey,
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 12,
+                                  fontFeatures: <FontFeature>[
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Switch.adaptive(
+                                key: const ValueKey<String>(
+                                  'reader_quick_autoscroll_switch',
+                                ),
+                                value: active,
+                                onChanged: disableToggle ? null : (enabled) => onToggle(
+                                  enabled,
+                                  sheetContext,
+                                  setSheetState,
+                                ),
+                              ),
+                            ],
+                          ),
+                          if (disableToggle) ...[
+                            const SizedBox(height: 10),
+                            _buildAutoAdvanceChapterEndNotice(),
+                          ],
+                          const SizedBox(height: 6),
+                          Row(
+                            children: [
+                              Text(
+                                minLabel,
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 12,
+                                  fontFeatures: <FontFeature>[
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                              Expanded(
+                                child: Slider(
+                                  key: const ValueKey<String>(
+                                    'reader_quick_autoscroll_slider',
+                                  ),
+                                  min: min,
+                                  max: max,
+                                  divisions: divisions,
+                                  value: value.clamp(min, max).toDouble(),
+                                  onChanged: (nextValue) {
+                                    onSliderChanged(nextValue);
+                                    setSheetState(() {});
+                                  },
+                                  onChangeEnd: (nextValue) async {
+                                    await onSliderChangeEnd(nextValue);
+                                    if (context.mounted) {
+                                      setSheetState(() {});
+                                    }
+                                  },
+                                ),
+                              ),
+                              Text(
+                                maxLabel,
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 12,
+                                  fontFeatures: <FontFeature>[
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                          if (extraBodyBuilder != null) ...[
+                            const SizedBox(height: 8),
+                            extraBodyBuilder(context, setSheetState, value),
+                            const SizedBox(height: 10),
+                          ] else
+                            const SizedBox(height: 4),
+                          Text(
+                            footerHint,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Colors.white60,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+          );
+        },
+      );
+    } finally {
+      _autoAdvanceSheetOpen = false;
+      _settingsOpen = false;
+    }
+  }
 
   void _onUserTouchInteraction() {}
 
@@ -2269,17 +2488,27 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
     if (!_fullScreen) {
       return const SizedBox.shrink();
     }
-    return ValueListenableBuilder<int>(
-      valueListenable: fullScreenStatusConfigVersion,
-      builder: (BuildContext context, int _, Widget? _) {
-        if (!fullScreenHasAnyStatusIndicator) {
-          return const SizedBox.shrink();
-        }
+    final autoListenable = _autoScrollActiveListenable;
+    final paceListenable = _autoAdvancePaceListenable;
+    final mergedListenable = Listenable.merge(<Listenable>[
+      fullScreenStatusConfigVersion,
+      ?autoListenable,
+      ?paceListenable,
+    ]);
+    return ListenableBuilder(
+      listenable: mergedListenable,
+      builder: (BuildContext context, Widget? _) {
         final showPage =
             fullScreenShowPageNumber && widget.pagesResult.pages.isNotEmpty;
         final showClock = fullScreenShowClock;
         final showBattery = fullScreenShowBattery;
-        if (!showPage && !showClock && !showBattery) {
+        final autoAdvanceBadge = (autoListenable?.value ?? false)
+            ? _autoAdvanceStatusBadge
+            : null;
+        if (!showPage &&
+            !showClock &&
+            !showBattery &&
+            autoAdvanceBadge == null) {
           return const SizedBox.shrink();
         }
 
@@ -2309,13 +2538,16 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
             alignment: alignment,
             child: Padding(
               padding: margin,
-              child: _FullScreenStatusPill(
-                currentNotifier: _currentNotifier,
-                pageCount: widget.pagesResult.pages.length,
-                halfBadgeProvider: () => _currentSplitHalfBadge,
-                showPageNumber: showPage,
-                showClock: showClock,
-                showBattery: showBattery,
+              child: IgnorePointer(
+                child: _FullScreenStatusPill(
+                  currentNotifier: _currentNotifier,
+                  pageCount: widget.pagesResult.pages.length,
+                  halfBadgeProvider: () => _currentSplitHalfBadge,
+                  showPageNumber: showPage,
+                  showClock: showClock,
+                  showBattery: showBattery,
+                  autoAdvanceBadge: autoAdvanceBadge,
+                ),
               ),
             ),
           ),
@@ -2448,9 +2680,11 @@ abstract class _ComicReaderState extends State<_ComicReader> with RouteAware {
             );
             switch (action) {
               case ReaderTapZoneAction.prev:
+                _consumeTapToolbarSuppression();
                 _readerControllerEvent.add("UP");
                 break;
               case ReaderTapZoneAction.next:
+                _consumeTapToolbarSuppression();
                 _readerControllerEvent.add("DOWN");
                 break;
               case ReaderTapZoneAction.menu:
@@ -6388,7 +6622,6 @@ class _ComicReaderWebToonState extends _ComicReaderState
   Duration? _lastAutoScrollElapsed;
   Duration _reduceMotionStepAccumulator = Duration.zero;
   bool _autoScrollTickApplying = false;
-  bool _autoScrollSheetOpen = false;
 
   int get _webToonHeaderCount =>
       (currentReaderShowChapterTransition &&
@@ -6409,6 +6642,13 @@ class _ComicReaderWebToonState extends _ComicReaderState
   @override
   ValueListenable<bool>? get _autoScrollActiveListenable =>
       _autoScrollActiveNotifier;
+
+  @override
+  Listenable? get _autoAdvancePaceListenable => webtoonAutoScrollSpeedNotifier;
+
+  @override
+  String? get _autoAdvanceStatusBadge =>
+      '自动滚动 ${formatWebToonAutoScrollSpeed(currentWebToonAutoScrollSpeed)}';
 
   @override
   bool get _isAutoScrollTickApplying => _autoScrollTickApplying;
@@ -6471,7 +6711,15 @@ class _ComicReaderWebToonState extends _ComicReaderState
 
   @override
   void _onUserTouchInteraction() {
-    _pauseWebToonAutoScroll();
+    if (_autoScrollActiveNotifier.value) {
+      if (_fullScreen) {
+        _suppressNextTapToolbarOpen = true;
+      }
+      _pauseWebToonAutoScroll();
+      if (mounted) {
+        defaultToast(context, '已暂停自动滚动', duration: 1);
+      }
+    }
   }
 
   bool _isAtChapterEnd() {
@@ -6495,6 +6743,7 @@ class _ComicReaderWebToonState extends _ComicReaderState
     if (_isAtChapterEnd()) return;
     _pressZoomController.cancel(immediate: true);
     _cancelPositionRestore();
+    _suppressNextTapToolbarOpen = false;
     _lastAutoScrollElapsed = null;
     _reduceMotionStepAccumulator = Duration.zero;
     _autoScrollActiveNotifier.value = true;
@@ -6518,7 +6767,7 @@ class _ComicReaderWebToonState extends _ComicReaderState
       _pauseWebToonAutoScroll();
       return;
     }
-    if ((_settingsOpen && !_autoScrollSheetOpen) ||
+    if ((_settingsOpen && !_autoAdvanceSheetOpen) ||
         _pressZoomController.isActive ||
         _pressZoomController.isTransforming) {
       _pauseWebToonAutoScroll();
@@ -6585,173 +6834,40 @@ class _ComicReaderWebToonState extends _ComicReaderState
   }
 
   @override
-  Future<void> _onOpenAutoScrollSheet() async {
-    if (_settingsOpen || !mounted) return;
-    _pressZoomController.cancel(immediate: true);
-    _settingsOpen = true;
-    _autoScrollSheetOpen = true;
-    try {
-      await showModalBottomSheet<void>(
-        context: context,
-        backgroundColor: Colors.transparent,
-        builder: (BuildContext sheetContext) {
-          final sheetTheme = buildReaderDarkSheetTheme(Theme.of(sheetContext));
-          return Theme(
-            data: sheetTheme,
-            child: StatefulBuilder(
-              builder: (BuildContext context, StateSetter setSheetState) {
-                return ValueListenableBuilder<bool>(
-                  valueListenable: _autoScrollActiveNotifier,
-                  builder: (BuildContext context, bool active, Widget? _) {
-                    final speed = currentWebToonAutoScrollSpeed;
-                    return Container(
-                      key: const ValueKey<String>(
-                        'reader_quick_autoscroll_sheet',
-                      ),
-                      decoration: const BoxDecoration(
-                        color: Color(0xFF1E1E22),
-                        borderRadius: BorderRadius.vertical(
-                          top: Radius.circular(24),
-                        ),
-                      ),
-                      padding: const EdgeInsets.fromLTRB(20, 10, 20, 18),
-                      child: SafeArea(
-                        top: false,
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Center(
-                              child: Container(
-                                width: 36,
-                                height: 4,
-                                margin: const EdgeInsets.only(bottom: 12),
-                                decoration: BoxDecoration(
-                                  color: Colors.white38,
-                                  borderRadius: BorderRadius.circular(999),
-                                ),
-                              ),
-                            ),
-                            Row(
-                              children: [
-                                Icon(
-                                  active
-                                      ? Icons.pause_circle_filled
-                                      : Icons.play_circle_outline,
-                                  color: active
-                                      ? sheetTheme.colorScheme.primary
-                                      : Colors.white,
-                                  size: 22,
-                                ),
-                                const SizedBox(width: 8),
-                                const Text(
-                                  '自动滚动',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                                const Spacer(),
-                                Text(
-                                  formatWebToonAutoScrollSpeed(speed),
-                                  key: const ValueKey<String>(
-                                    'reader_quick_autoscroll_speed_label',
-                                  ),
-                                  style: const TextStyle(
-                                    color: Colors.white70,
-                                    fontSize: 12,
-                                    fontFeatures: <FontFeature>[
-                                      FontFeature.tabularFigures(),
-                                    ],
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Switch.adaptive(
-                                  key: const ValueKey<String>(
-                                    'reader_quick_autoscroll_switch',
-                                  ),
-                                  value: active,
-                                  onChanged: (enabled) {
-                                    if (enabled) {
-                                      _startWebToonAutoScroll();
-                                    } else {
-                                      _pauseWebToonAutoScroll();
-                                    }
-                                    setSheetState(() {});
-                                  },
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 6),
-                            Row(
-                              children: [
-                                const Text(
-                                  '慢',
-                                  style: TextStyle(
-                                    color: Colors.white70,
-                                    fontSize: 12,
-                                  ),
-                                ),
-                                Expanded(
-                                  child: Slider(
-                                    key: const ValueKey<String>(
-                                      'reader_quick_autoscroll_slider',
-                                    ),
-                                    min: webtoonAutoScrollSpeedMin,
-                                    max: webtoonAutoScrollSpeedMax,
-                                    divisions: 44,
-                                    value: speed
-                                        .clamp(
-                                          webtoonAutoScrollSpeedMin,
-                                          webtoonAutoScrollSpeedMax,
-                                        )
-                                        .toDouble(),
-                                    onChanged: (value) {
-                                      previewWebToonAutoScrollSpeed(value);
-                                      setSheetState(() {});
-                                    },
-                                    onChangeEnd: (value) async {
-                                      await commitWebToonAutoScrollSpeed(value);
-                                      if (context.mounted) {
-                                        setSheetState(() {});
-                                      }
-                                    },
-                                  ),
-                                ),
-                                const Text(
-                                  '快',
-                                  style: TextStyle(
-                                    color: Colors.white70,
-                                    fontSize: 12,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 4),
-                            const Text(
-                              '轻触画面或切到后台时立即暂停',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                color: Colors.white60,
-                                fontSize: 12,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    );
-                  },
-                );
-              },
-            ),
-          );
-        },
-      );
-    } finally {
-      _autoScrollSheetOpen = false;
-      _settingsOpen = false;
-    }
+  Future<void> _onOpenAutoScrollSheet() {
+    return _showAutoAdvanceQuickSheet(
+      atChapterEnd: _isAtChapterEnd,
+      activeListenable: _autoScrollActiveNotifier,
+      title: '自动滚动',
+      currentValue: () => currentWebToonAutoScrollSpeed,
+      formatValueLabel: formatWebToonAutoScrollSpeed,
+      valueLabelKey: const ValueKey<String>(
+        'reader_quick_autoscroll_speed_label',
+      ),
+      min: webtoonAutoScrollSpeedMin,
+      max: webtoonAutoScrollSpeedMax,
+      divisions: 44,
+      minLabel: '慢',
+      maxLabel: '快',
+      onSliderChanged: previewWebToonAutoScrollSpeed,
+      onSliderChangeEnd: commitWebToonAutoScrollSpeed,
+      onToggle: (enabled, sheetContext, setSheetState) {
+        if (enabled) {
+          if (!_isAtChapterEnd()) {
+            unawaited(_onFullScreenChange(true));
+            _startWebToonAutoScroll();
+            if (sheetContext.mounted) {
+              Navigator.of(sheetContext).pop();
+            }
+            return;
+          }
+        } else {
+          _pauseWebToonAutoScroll();
+        }
+        setSheetState(() {});
+      },
+      footerHint: '轻触画面或切到后台时立即暂停',
+    );
   }
 
   void _onListCurrentChange() {
@@ -7023,7 +7139,6 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState
     false,
   );
   Timer? _autoTurnTimer;
-  bool _autoTurnSheetOpen = false;
 
   @override
   bool get _supportsWebToonAutoScroll => true;
@@ -7031,6 +7146,13 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState
   @override
   ValueListenable<bool>? get _autoScrollActiveListenable =>
       _autoTurnActiveNotifier;
+
+  @override
+  Listenable? get _autoAdvancePaceListenable => pagedAutoTurnIntervalNotifier;
+
+  @override
+  String? get _autoAdvanceStatusBadge =>
+      '自动翻页 ${clampPagedAutoTurnInterval(currentPagedAutoTurnInterval)}秒';
 
   @override
   String get _autoScrollLabel => '自动翻页';
@@ -7176,6 +7298,9 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState
         _suppressNextTapToolbarOpen = true;
       }
       _pauseWebToonAutoScroll();
+      if (mounted) {
+        defaultToast(context, '已暂停自动翻页', duration: 1);
+      }
     }
   }
 
@@ -7194,7 +7319,7 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState
       return;
     }
     if (!_fullScreen ||
-        (_settingsOpen && !_autoTurnSheetOpen) ||
+        (_settingsOpen && !_autoAdvanceSheetOpen) ||
         _pressZoomController.isActive ||
         _pressZoomController.isTransforming) {
       _pauseWebToonAutoScroll();
@@ -7226,192 +7351,68 @@ abstract class _BaseComicReaderGalleryState extends _ComicReaderState
   }
 
   @override
-  Future<void> _onOpenAutoScrollSheet() async {
-    if (_settingsOpen || !mounted) return;
-    _pressZoomController.cancel(immediate: true);
-    _settingsOpen = true;
-    _autoTurnSheetOpen = true;
-    try {
-      await showReaderDarkBottomSheet<void>(
-        context: context,
-        builder: (BuildContext sheetContext) {
-          final sheetTheme = buildReaderDarkSheetTheme(Theme.of(sheetContext));
-          return ReaderDarkSheetChrome(
-            child: StatefulBuilder(
-              builder: (BuildContext context, StateSetter setSheetState) {
-                return ValueListenableBuilder<bool>(
-                  valueListenable: _autoTurnActiveNotifier,
-                  builder: (BuildContext context, bool active, Widget? _) {
-                    final interval = clampPagedAutoTurnInterval(
-                      currentPagedAutoTurnInterval,
-                    );
-                    return Padding(
-                      key: const ValueKey<String>(
-                        'reader_quick_autoscroll_sheet',
-                      ),
-                      padding: const EdgeInsets.fromLTRB(20, 4, 20, 18),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Row(
-                            children: [
-                              Icon(
-                                active
-                                    ? Icons.pause_circle_filled
-                                    : Icons.play_circle_outline,
-                                color: active
-                                    ? sheetTheme.colorScheme.primary
-                                    : Colors.white,
-                                size: 22,
-                              ),
-                              const SizedBox(width: 8),
-                              const Text(
-                                '自动翻页',
-                                style: TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              const Spacer(),
-                              Text(
-                                formatPagedAutoTurnInterval(interval),
-                                key: const ValueKey<String>(
-                                  'reader_quick_autoturn_interval_label',
-                                ),
-                                style: const TextStyle(
-                                  color: Colors.white70,
-                                  fontSize: 12,
-                                  fontFeatures: <FontFeature>[
-                                    FontFeature.tabularFigures(),
-                                  ],
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Switch.adaptive(
-                                key: const ValueKey<String>(
-                                  'reader_quick_autoscroll_switch',
-                                ),
-                                value: active,
-                                onChanged: (enabled) {
-                                  if (enabled) {
-                                    if (!_isAtPagedAutoTurnEnd()) {
-                                      unawaited(_onFullScreenChange(true));
-                                      _startPagedAutoTurn();
-                                      if (sheetContext.mounted) {
-                                        Navigator.of(sheetContext).pop();
-                                      }
-                                      return;
-                                    }
-                                  } else {
-                                    _pauseWebToonAutoScroll();
-                                  }
-                                  setSheetState(() {});
-                                },
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 6),
-                          Row(
-                            children: [
-                              const Text(
-                                '$pagedAutoTurnIntervalMin 秒',
-                                style: TextStyle(
-                                  color: Colors.white70,
-                                  fontSize: 12,
-                                  fontFeatures: <FontFeature>[
-                                    FontFeature.tabularFigures(),
-                                  ],
-                                ),
-                              ),
-                              Expanded(
-                                child: Slider(
-                                  key: const ValueKey<String>(
-                                    'reader_quick_autoscroll_slider',
-                                  ),
-                                  min: pagedAutoTurnIntervalMin.toDouble(),
-                                  max: pagedAutoTurnIntervalMax.toDouble(),
-                                  divisions:
-                                      pagedAutoTurnIntervalMax -
-                                      pagedAutoTurnIntervalMin,
-                                  value: interval.toDouble(),
-                                  onChanged: (value) {
-                                    previewPagedAutoTurnInterval(value.round());
-                                    setSheetState(() {});
-                                  },
-                                  onChangeEnd: (value) async {
-                                    await commitPagedAutoTurnInterval(
-                                      value.round(),
-                                    );
-                                    if (context.mounted) {
-                                      setSheetState(() {});
-                                    }
-                                  },
-                                ),
-                              ),
-                              const Text(
-                                '$pagedAutoTurnIntervalMax 秒',
-                                style: TextStyle(
-                                  color: Colors.white70,
-                                  fontSize: 12,
-                                  fontFeatures: <FontFeature>[
-                                    FontFeature.tabularFigures(),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 8),
-                          Wrap(
-                            key: const ValueKey<String>(
-                              'reader_quick_autoturn_presets',
-                            ),
-                            alignment: WrapAlignment.spaceBetween,
-                            spacing: 6,
-                            runSpacing: 6,
-                            children: [
-                              for (final seconds
-                                  in pagedAutoTurnIntervalPresets)
-                                ChoiceChip(
-                                  key: ValueKey<String>(
-                                    'reader_quick_autoturn_preset_$seconds',
-                                  ),
-                                  label: Text('$seconds秒'),
-                                  selected: interval == seconds,
-                                  onSelected: (selected) async {
-                                    if (!selected) return;
-                                    await commitPagedAutoTurnInterval(seconds);
-                                    if (context.mounted) {
-                                      setSheetState(() {});
-                                    }
-                                  },
-                                ),
-                            ],
-                          ),
-                          const SizedBox(height: 10),
-                          const Text(
-                            '轻触画面、按键、打开工具栏或切到后台时立即暂停',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              color: Colors.white60,
-                              fontSize: 12,
-                            ),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-                );
-              },
-            ),
-          );
-        },
-      );
-    } finally {
-      _autoTurnSheetOpen = false;
-      _settingsOpen = false;
-    }
+  Future<void> _onOpenAutoScrollSheet() {
+    return _showAutoAdvanceQuickSheet(
+      atChapterEnd: _isAtPagedAutoTurnEnd,
+      activeListenable: _autoTurnActiveNotifier,
+      title: '自动翻页',
+      currentValue: () =>
+          clampPagedAutoTurnInterval(currentPagedAutoTurnInterval).toDouble(),
+      formatValueLabel: (value) => formatPagedAutoTurnInterval(value.round()),
+      valueLabelKey: const ValueKey<String>(
+        'reader_quick_autoturn_interval_label',
+      ),
+      min: pagedAutoTurnIntervalMin.toDouble(),
+      max: pagedAutoTurnIntervalMax.toDouble(),
+      divisions: pagedAutoTurnIntervalMax - pagedAutoTurnIntervalMin,
+      minLabel: '$pagedAutoTurnIntervalMin 秒',
+      maxLabel: '$pagedAutoTurnIntervalMax 秒',
+      onSliderChanged: (value) => previewPagedAutoTurnInterval(value.round()),
+      onSliderChangeEnd: (value) => commitPagedAutoTurnInterval(value.round()),
+      onToggle: (enabled, sheetContext, setSheetState) {
+        if (enabled) {
+          if (!_isAtPagedAutoTurnEnd()) {
+            unawaited(_onFullScreenChange(true));
+            _startPagedAutoTurn();
+            if (sheetContext.mounted) {
+              Navigator.of(sheetContext).pop();
+            }
+            return;
+          }
+        } else {
+          _pauseWebToonAutoScroll();
+        }
+        setSheetState(() {});
+      },
+      extraBodyBuilder:
+          (BuildContext context, StateSetter setSheetState, double value) {
+            final interval = value.round();
+            return Wrap(
+              key: const ValueKey<String>('reader_quick_autoturn_presets'),
+              alignment: WrapAlignment.spaceBetween,
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final seconds in pagedAutoTurnIntervalPresets)
+                  ChoiceChip(
+                    key: ValueKey<String>(
+                      'reader_quick_autoturn_preset_$seconds',
+                    ),
+                    label: Text('$seconds秒'),
+                    selected: interval == seconds,
+                    onSelected: (selected) async {
+                      if (!selected) return;
+                      await commitPagedAutoTurnInterval(seconds);
+                      if (context.mounted) {
+                        setSheetState(() {});
+                      }
+                    },
+                  ),
+              ],
+            );
+          },
+      footerHint: '轻触画面、按键、打开工具栏或切到后台时立即暂停',
+    );
   }
 
   void _disposePhotoControllers({bool defer = false}) {
@@ -9432,6 +9433,7 @@ class _FullScreenStatusPill extends StatefulWidget {
   final bool showPageNumber;
   final bool showClock;
   final bool showBattery;
+  final String? autoAdvanceBadge;
 
   const _FullScreenStatusPill({
     required this.currentNotifier,
@@ -9440,6 +9442,7 @@ class _FullScreenStatusPill extends StatefulWidget {
     required this.showPageNumber,
     required this.showClock,
     required this.showBattery,
+    this.autoAdvanceBadge,
   });
 
   @override
@@ -9571,6 +9574,10 @@ class _FullScreenStatusPillState extends State<_FullScreenStatusPill>
         if (battery != null) {
           segments.add('${battery.level}%');
         }
+        final autoAdvanceBadge = widget.autoAdvanceBadge;
+        if (autoAdvanceBadge != null && autoAdvanceBadge.isNotEmpty) {
+          segments.add(autoAdvanceBadge);
+        }
         if (segments.isEmpty) {
           return const SizedBox.shrink();
         }
@@ -9589,6 +9596,15 @@ class _FullScreenStatusPillState extends State<_FullScreenStatusPill>
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
+              if (autoAdvanceBadge != null && autoAdvanceBadge.isNotEmpty) ...[
+                const Icon(
+                  Icons.play_arrow_rounded,
+                  key: ValueKey<String>('reader_fullscreen_autoadvance_icon'),
+                  size: 12,
+                  color: Color(0xE6FFFFFF),
+                ),
+                const SizedBox(width: 2),
+              ],
               Text(
                 segments.join(' · '),
                 style: const TextStyle(

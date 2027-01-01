@@ -27,7 +27,7 @@ import 'package:wnacg/configs/versions.dart';
 import 'package:wnacg/screens/browser_screen.dart';
 import 'package:wnacg/screens/components/comic_list.dart';
 import 'package:wnacg/screens/components/comic_pager.dart';
-import 'package:wnacg/screens/components/content_loading.dart';
+import 'package:wnacg/screens/components/skeleton_loader.dart';
 import 'package:wnacg/screens/components/images.dart';
 import 'package:wnacg/screens/favourite_screen.dart';
 
@@ -222,9 +222,9 @@ void main() {
           ),
         );
 
-        // 1) Initial unloaded state shows ContentLoading, NOT empty state.
+        // 1) Initial unloaded state shows ComicFeedSkeleton, NOT empty state.
         await tester.pump();
-        expect(find.byType(ContentLoading), findsOneWidget);
+        expect(find.byType(ComicFeedSkeleton), findsOneWidget);
         expect(find.byKey(comicPagerEmptyKey), findsNothing);
 
         // 2) Resolve empty -> shows clear empty state + refresh CTA.

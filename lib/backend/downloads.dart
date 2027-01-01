@@ -15,9 +15,16 @@ import '../screens/components/error_types.dart';
 import 'cache.dart' as cache;
 import 'download_storage.dart'
     show
+        ResolvedDownloadsStorageBounds,
         activeDownloadsDirPath,
         approvedDownloadsDirPaths,
-        isDownloadPathOnUnavailableVolume;
+        hasDisallowedDownloadPathChars,
+        hasDownloadPathTraversalSegment,
+        isDownloadCandidatePathWithinBounds,
+        isDownloadPathOnUnavailableVolume,
+        isResolvedDownloadPathWithinApprovedRoots,
+        normalizeDownloadCandidatePath,
+        resolveDownloadsStorageBounds;
 import 'site.dart' as site;
 import 'storage.dart';
 
@@ -863,6 +870,20 @@ class _DownloadManager {
 
   static const int _sqlInChunkSize = 500;
   static const int _bulkIoConcurrency = 8;
+
+  static Iterable<({List<int> chunk, String placeholders})> _chunkSqlInIds(
+    List<int> ids, {
+    int chunkSize = _sqlInChunkSize,
+  }) sync* {
+    for (var start = 0; start < ids.length; start += chunkSize) {
+      final end = start + chunkSize < ids.length
+          ? start + chunkSize
+          : ids.length;
+      final chunk = ids.sublist(start, end);
+      final placeholders = List<String>.filled(chunk.length, '?').join(',');
+      yield (chunk: chunk, placeholders: placeholders);
+    }
+  }
 
   String? _resolveActiveMirrorHost(String? overrideHost) {
     final explicit = overrideHost?.trim();
@@ -1731,12 +1752,7 @@ class _DownloadManager {
       }
 
       final existingById = <int, Map<String, Object?>>{};
-      for (var start = 0; start < sortedIds.length; start += _sqlInChunkSize) {
-        final end = start + _sqlInChunkSize < sortedIds.length
-            ? start + _sqlInChunkSize
-            : sortedIds.length;
-        final chunk = sortedIds.sublist(start, end);
-        final placeholders = List<String>.filled(chunk.length, '?').join(',');
+      for (final (:chunk, :placeholders) in _chunkSqlInIds(sortedIds)) {
         final rows = await database.query(
           _downloadsTable,
           columns: const <String>[
@@ -1856,19 +1872,9 @@ class _DownloadManager {
         await _runDbWrite(database, (d) async {
           await d.transaction((txn) async {
             if (deletingIds.isNotEmpty) {
-              for (
-                var start = 0;
-                start < deletingIds.length;
-                start += _sqlInChunkSize
-              ) {
-                final end = start + _sqlInChunkSize < deletingIds.length
-                    ? start + _sqlInChunkSize
-                    : deletingIds.length;
-                final chunk = deletingIds.sublist(start, end);
-                final placeholders = List<String>.filled(
-                  chunk.length,
-                  '?',
-                ).join(',');
+              for (final (:chunk, :placeholders) in _chunkSqlInIds(
+                deletingIds,
+              )) {
                 await txn.delete(
                   _downloadPagesTable,
                   where: 'comic_id IN ($placeholders)',
@@ -1943,19 +1949,7 @@ class _DownloadManager {
               }
               await batch.commit(noResult: true);
 
-              for (
-                var start = 0;
-                start < failedIds.length;
-                start += _sqlInChunkSize
-              ) {
-                final end = start + _sqlInChunkSize < failedIds.length
-                    ? start + _sqlInChunkSize
-                    : failedIds.length;
-                final chunk = failedIds.sublist(start, end);
-                final placeholders = List<String>.filled(
-                  chunk.length,
-                  '?',
-                ).join(',');
+              for (final (:chunk, :placeholders) in _chunkSqlInIds(failedIds)) {
                 await txn.rawUpdate(
                   'UPDATE $_downloadPagesTable '
                   'SET status = ? '
@@ -2196,15 +2190,10 @@ class _DownloadManager {
           >{};
       final pageCountOnlyByOrigin = <String, Map<int, int>>{};
 
-      for (var start = 0; start < ids.length; start += _sqlInChunkSize) {
+      for (final (:chunk, :placeholders) in _chunkSqlInIds(ids)) {
         if (!_isStorageActive(database)) {
           return;
         }
-        final end = start + _sqlInChunkSize < ids.length
-            ? start + _sqlInChunkSize
-            : ids.length;
-        final chunk = ids.sublist(start, end);
-        final placeholders = List<String>.filled(chunk.length, '?').join(',');
         _downloadsSelectCount++;
         final rows = await database.query(
           _downloadsTable,
@@ -2449,91 +2438,17 @@ class _DownloadManager {
     _pump();
   }
 
-  Future<
-    ({
-      String canonicalDataDir,
-      List<({String rawDownloadsDir, String resolvedDownloadsDir})>
-      approvedRoots,
-    })?
-  >
+  Future<ResolvedDownloadsStorageBounds?>
   _resolveDownloadsStorageBounds() async {
     try {
       final basePath = _boundDataDirPath ?? dataDir.path;
-      final rootDir = Directory(basePath);
-      final rawDataDir = p.normalize(rootDir.absolute.path);
-      final canonicalDataDir = p.normalize(
-        await rootDir.resolveSymbolicLinks(),
-      );
-      final rawInternalDownloads = p.normalize(
-        p.join(rawDataDir, downloadsDirName),
-      );
-      final canonicalInternalDownloads = p.normalize(
-        p.join(canonicalDataDir, downloadsDirName),
-      );
-      final approvedRoots =
-          <({String rawDownloadsDir, String resolvedDownloadsDir})>[];
-
-      final internalType = await FileSystemEntity.type(
-        canonicalInternalDownloads,
-        followLinks: false,
-      );
-      if (internalType == FileSystemEntityType.directory) {
-        final resolvedInternal = p.normalize(
-          await Directory(canonicalInternalDownloads).resolveSymbolicLinks(),
-        );
-        if (p.isWithin(canonicalDataDir, resolvedInternal)) {
-          approvedRoots.add((
-            rawDownloadsDir: rawInternalDownloads,
-            resolvedDownloadsDir: resolvedInternal,
-          ));
-        }
-      }
-
-      for (final candidateDirPath in approvedDownloadsDirPaths(
+      final bounds = await resolveDownloadsStorageBounds(
         fallbackDataDirPath: basePath,
-      )) {
-        final normCandidate = p.normalize(candidateDirPath);
-        if (normCandidate == rawInternalDownloads ||
-            normCandidate == canonicalInternalDownloads) {
-          continue;
-        }
-        try {
-          final parentRoot = Directory(p.dirname(normCandidate));
-          if (!await parentRoot.exists()) {
-            continue;
-          }
-          final canonicalParent = p.normalize(
-            await parentRoot.resolveSymbolicLinks(),
-          );
-          final extDownloadsDir = p.normalize(
-            p.join(canonicalParent, downloadsDirName),
-          );
-          final extType = await FileSystemEntity.type(
-            extDownloadsDir,
-            followLinks: false,
-          );
-          if (extType != FileSystemEntityType.directory) {
-            continue;
-          }
-          final resolvedExt = p.normalize(
-            await Directory(extDownloadsDir).resolveSymbolicLinks(),
-          );
-          if (!p.isWithin(canonicalParent, resolvedExt)) {
-            continue;
-          }
-          approvedRoots.add((
-            rawDownloadsDir: normCandidate,
-            resolvedDownloadsDir: resolvedExt,
-          ));
-        } catch (_) {
-          // Unmounted external volume; skip without failing internal roots.
-        }
-      }
-
-      if (approvedRoots.isEmpty) {
+      );
+      if (bounds.approvedRoots.isEmpty) {
         return null;
       }
-      return (canonicalDataDir: canonicalDataDir, approvedRoots: approvedRoots);
+      return bounds;
     } catch (_) {
       return null;
     }
@@ -2590,8 +2505,7 @@ class _DownloadManager {
       }
       return _validateIntegrityFile(
         rawPath,
-        canonicalDataDir: bounds.canonicalDataDir,
-        approvedRoots: bounds.approvedRoots,
+        bounds: bounds,
         canonicalParentCache: canonicalParentCache,
       );
     }
@@ -2818,19 +2732,7 @@ class _DownloadManager {
               entry.value,
             );
           }
-          for (
-            var start = 0;
-            start < sortedIds.length;
-            start += _sqlInChunkSize
-          ) {
-            final end = start + _sqlInChunkSize < sortedIds.length
-                ? start + _sqlInChunkSize
-                : sortedIds.length;
-            final chunk = sortedIds.sublist(start, end);
-            final placeholders = List<String>.filled(
-              chunk.length,
-              '?',
-            ).join(',');
+          for (final (:chunk, :placeholders) in _chunkSqlInIds(sortedIds)) {
             await txn.rawUpdate(
               'UPDATE $_downloadsTable '
               'SET status = ?, updated_at = MAX(updated_at, ?) '
@@ -2911,19 +2813,7 @@ class _DownloadManager {
       final now = DateTime.now().millisecondsSinceEpoch;
       await _runDbWrite(database, (d) async {
         await d.transaction((txn) async {
-          for (
-            var start = 0;
-            start < sortedIds.length;
-            start += _sqlInChunkSize
-          ) {
-            final end = start + _sqlInChunkSize < sortedIds.length
-                ? start + _sqlInChunkSize
-                : sortedIds.length;
-            final chunk = sortedIds.sublist(start, end);
-            final placeholders = List<String>.filled(
-              chunk.length,
-              '?',
-            ).join(',');
+          for (final (:chunk, :placeholders) in _chunkSqlInIds(sortedIds)) {
             if (resolvedHost != null) {
               await txn.rawUpdate(
                 'UPDATE $_downloadsTable '
@@ -3003,15 +2893,10 @@ class _DownloadManager {
     }
 
     final eligible = <({int id, int queueOrder})>[];
-    for (var start = 0; start < uniqueIds.length; start += _sqlInChunkSize) {
+    for (final (:chunk, :placeholders) in _chunkSqlInIds(uniqueIds)) {
       if (!_isStorageActive(database)) {
         return;
       }
-      final end = start + _sqlInChunkSize < uniqueIds.length
-          ? start + _sqlInChunkSize
-          : uniqueIds.length;
-      final chunk = uniqueIds.sublist(start, end);
-      final placeholders = List<String>.filled(chunk.length, '?').join(',');
       final rows = await database.query(
         _downloadsTable,
         columns: const <String>['id', 'queue_order'],
@@ -3078,19 +2963,7 @@ class _DownloadManager {
       final now = DateTime.now().millisecondsSinceEpoch;
       await _runDbWrite(database, (d) async {
         await d.transaction((txn) async {
-          for (
-            var start = 0;
-            start < sortedIds.length;
-            start += _sqlInChunkSize
-          ) {
-            final end = start + _sqlInChunkSize < sortedIds.length
-                ? start + _sqlInChunkSize
-                : sortedIds.length;
-            final chunk = sortedIds.sublist(start, end);
-            final placeholders = List<String>.filled(
-              chunk.length,
-              '?',
-            ).join(',');
+          for (final (:chunk, :placeholders) in _chunkSqlInIds(sortedIds)) {
             await txn.rawUpdate(
               'UPDATE $_downloadsTable '
               'SET deleting = 1, '
@@ -3111,19 +2984,7 @@ class _DownloadManager {
       if (_isStorageActive(database)) {
         await _runDbWrite(database, (d) async {
           await d.transaction((txn) async {
-            for (
-              var start = 0;
-              start < sortedIds.length;
-              start += _sqlInChunkSize
-            ) {
-              final end = start + _sqlInChunkSize < sortedIds.length
-                  ? start + _sqlInChunkSize
-                  : sortedIds.length;
-              final chunk = sortedIds.sublist(start, end);
-              final placeholders = List<String>.filled(
-                chunk.length,
-                '?',
-              ).join(',');
+            for (final (:chunk, :placeholders) in _chunkSqlInIds(sortedIds)) {
               await txn.delete(
                 _downloadPagesTable,
                 where: 'comic_id IN ($placeholders)',
@@ -3374,16 +3235,11 @@ class _DownloadManager {
       }
 
       final rowsById = <int, Map<String, Object?>>{};
-      for (var start = 0; start < toFetchIds.length; start += _sqlInChunkSize) {
+      for (final (:chunk, :placeholders) in _chunkSqlInIds(toFetchIds)) {
         if (!_isStorageActive(database) ||
             _stopGeneration != startStopGeneration) {
           return;
         }
-        final end = start + _sqlInChunkSize < toFetchIds.length
-            ? start + _sqlInChunkSize
-            : toFetchIds.length;
-        final chunk = toFetchIds.sublist(start, end);
-        final placeholders = List<String>.filled(chunk.length, '?').join(',');
         _downloadsSelectCount++;
         final rows = await database.query(
           _downloadsTable,
@@ -3408,20 +3264,11 @@ class _DownloadManager {
             comicId,
       ];
       final pageRowsByComicId = <int, List<Map<String, Object?>>>{};
-      for (
-        var start = 0;
-        start < fetchPageIds.length;
-        start += _sqlInChunkSize
-      ) {
+      for (final (:chunk, :placeholders) in _chunkSqlInIds(fetchPageIds)) {
         if (!_isStorageActive(database) ||
             _stopGeneration != startStopGeneration) {
           return;
         }
-        final end = start + _sqlInChunkSize < fetchPageIds.length
-            ? start + _sqlInChunkSize
-            : fetchPageIds.length;
-        final chunk = fetchPageIds.sublist(start, end);
-        final placeholders = List<String>.filled(chunk.length, '?').join(',');
         final pageRows = await database.query(
           _downloadPagesTable,
           where: 'comic_id IN ($placeholders)',
@@ -4799,40 +4646,27 @@ Future<bool> _isValidFile(String path) async {
   }
 }
 
-final RegExp _integrityControlCharsPattern = RegExp(r'[\x00-\x1F\x7F]');
-final RegExp _integrityPathSplitPattern = RegExp(r'[/\\]');
-
 Future<bool> _validateIntegrityFile(
   String rawPath, {
-  required String canonicalDataDir,
-  required List<({String rawDownloadsDir, String resolvedDownloadsDir})>
-  approvedRoots,
+  required ResolvedDownloadsStorageBounds bounds,
   Map<String, Future<String?>>? canonicalParentCache,
 }) async {
   final trimmed = rawPath.trim();
-  if (trimmed.isEmpty || _integrityControlCharsPattern.hasMatch(trimmed)) {
-    return false;
-  }
-  if (trimmed
-      .split(_integrityPathSplitPattern)
-      .any((segment) => segment == '..')) {
+  if (hasDisallowedDownloadPathChars(trimmed) ||
+      hasDownloadPathTraversalSegment(trimmed)) {
     return false;
   }
 
-  final isAbsolute = p.isAbsolute(trimmed);
-  final candidatePath = isAbsolute
-      ? p.normalize(trimmed)
-      : p.normalize(p.join(canonicalDataDir, trimmed));
-  final passesPreCheck = isAbsolute
-      ? approvedRoots.any(
-          (entry) =>
-              p.isWithin(entry.resolvedDownloadsDir, candidatePath) ||
-              p.isWithin(entry.rawDownloadsDir, candidatePath),
-        )
-      : approvedRoots.any(
-          (entry) => p.isWithin(entry.resolvedDownloadsDir, candidatePath),
-        );
-  if (!passesPreCheck) {
+  final (:isAbsolute, :candidatePath) = normalizeDownloadCandidatePath(
+    trimmed,
+    canonicalDataDir: bounds.canonicalDataDir,
+  );
+  if (!isDownloadCandidatePathWithinBounds(
+    candidatePath,
+    isAbsolute: isAbsolute,
+    bounds: bounds,
+    relativeMustBeInternal: false,
+  )) {
     return false;
   }
 
@@ -4859,10 +4693,10 @@ Future<bool> _validateIntegrityFile(
     }
 
     final canonicalFilePath = p.normalize(p.join(canonicalParent, fileName));
-    final withinApproved = approvedRoots.any(
-      (entry) => p.isWithin(entry.resolvedDownloadsDir, canonicalFilePath),
-    );
-    if (!withinApproved) {
+    if (!isResolvedDownloadPathWithinApprovedRoots(
+      canonicalFilePath,
+      bounds.approvedRoots,
+    )) {
       return false;
     }
 

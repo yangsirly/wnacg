@@ -575,6 +575,18 @@ void main() {
           expect(deviceB.error, isNull);
           expect(localB.properties[cloudSyncRecommendKey], contains('"55"'));
 
+          // Missing metadata after a scope change is not an explicit clear.
+          final rev = server.buckets['recommend']!.rev;
+          localA.properties.remove(cloudSyncRecommendKey);
+          await deviceA.syncNow();
+          expect(deviceA.error, isNull);
+          expect(server.buckets['recommend']!.rev, rev);
+          expect(localA.properties[cloudSyncRecommendKey], contains('"55"'));
+          expect(
+            localA.properties[cloudSyncRecommendKey],
+            contains('"enabled":true'),
+          );
+
           // Device A adds a new vote and syncs.
           clockA.advance(const Duration(seconds: 10));
           localA.properties[cloudSyncRecommendKey] = jsonEncode(

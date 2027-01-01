@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:wnacg/backend/cloud_sync/cloud_sync_buckets.dart';
 import 'package:wnacg/backend/cloud_sync/cloud_sync_store.dart';
 import 'package:wnacg/backend/local_backup.dart';
 import 'package:wnacg/backend/portable_property_registry.dart';
@@ -35,6 +36,172 @@ void main() {
     if (await tempDir.exists()) {
       await tempDir.delete(recursive: true);
     }
+  });
+
+  group('recommend sync data loss', () {
+    test(
+      'a clear older than a SQLite-only like cannot disable and purge it',
+      () async {
+        var now = 100;
+        final store = RecommendStore(nowMs: () => now);
+        final sync = StorageCloudSyncLocalStore(scopeProvider: () => null);
+        await store.setEnabled(true);
+        now = 300;
+        await store.setFeedback(
+          workId: 42,
+          vote: TagFeedbackVote.like,
+          tags: ['tag'],
+        );
+        final snapshot = await sync.read(buckets: {'recommend'});
+        final doc = splitRecommendDocument(
+          snapshot.properties[portableRecommendKey],
+        ).document;
+        expect(doc['at'], 100);
+        final merged = mergeCloudSyncBucket('recommend', doc, {
+          'cleared': true,
+          'clearedAt': 200,
+        });
+        final result = materializeCloudSyncBuckets(
+          currentProperties: snapshot.properties,
+          buckets: {'recommend': merged.document},
+        );
+        await sync.writeProperties(result.properties);
+        final state = (await store.inspectState()).state;
+        expect(state.enabled, isTrue);
+        expect(state.feedback.keys, contains(42));
+        expect(
+          await storage.readRecommendFeedbackRows(store.currentAccountScope),
+          hasLength(1),
+        );
+        expect(
+          mergeCloudSyncBucket('recommend', doc, {
+            'cleared': true,
+            'clearedAt': 400,
+          }).document['cleared'],
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'missing or invalid clear does not synthesize a disabled property',
+      () {
+        const raw = '{"v":1,"enabled":true,"at":100}';
+        for (final doc in <Map<String, Object?>>[
+          {},
+          {'cleared': true},
+          {'cleared': true, 'clearedAt': 0},
+        ]) {
+          final result = materializeCloudSyncBuckets(
+            currentProperties: {portableRecommendKey: raw},
+            buckets: {'recommend': doc},
+          );
+          expect(result.properties[portableRecommendKey] ?? raw, raw);
+        }
+        expect(
+          materializeCloudSyncBuckets(
+            currentProperties: {},
+            buckets: {'recommend_folder': {}},
+          ).properties,
+          isNot(contains(portableRecommendKey)),
+        );
+      },
+    );
+
+    test(
+      'recover migrated rows only for missing metadata in their own scope',
+      () async {
+        var scope = 'a';
+        final store = RecommendStore(
+          scopeProvider: () => scope,
+          legacyOriginScopesProvider: () => [],
+        );
+        final id = store.currentAccountScope;
+        await storage.replaceRecommendFeedbackScope(id, [
+          for (final style in ['default', 's3'])
+            storage.RecommendFeedbackRow(
+              accountScope: id,
+              styleId: style,
+              workId: 42,
+              vote: 1,
+              tagsJson: '["tag"]',
+              updatedAt: 300,
+            ),
+        ]);
+        final state = (await store.inspectState()).state;
+        expect(state.enabled, isFalse);
+        expect(state.feedback.keys, contains(42));
+        expect(state.otherStyles['s3']!.feedback.keys, contains(42));
+        scope = 'b';
+        expect((await store.inspectState()).state.feedback, isEmpty);
+        scope = 'a';
+        await storage.writeProperty(store.currentStorageKey, '');
+        expect((await store.inspectState()).state.feedback, isEmpty);
+      },
+    );
+
+    test(
+      'newer partial v2 documents cannot implicitly disable preferences',
+      () {
+        final local = <String, Object?>{
+          'v': 2,
+          'enabled': true,
+          'styles': [
+            {
+              'id': 'default',
+              'name': '综合',
+              'feedback': {
+                '42': {
+                  'at': 300,
+                  'v': 1,
+                  'tags': ['tag'],
+                },
+              },
+            },
+          ],
+        };
+        expect(
+          mergeCloudSyncBucket('recommend', local, {
+            'cleared': true,
+            'clearedAt': 200,
+          }).document['enabled'],
+          isTrue,
+        );
+        expect(
+          mergeCloudSyncBucket('recommend', local, {
+            'v': 2,
+            'styles': [
+              {'id': 'default', 'name': '综合', 'at': 400},
+            ],
+          }).document['enabled'],
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'an in-flight clear cannot follow a switch to another account',
+      () async {
+        var scope = 'b';
+        final store = RecommendStore(
+          scopeProvider: () => scope,
+          legacyOriginScopesProvider: () => [],
+        );
+        await store.setEnabled(true);
+        await store.setFeedback(
+          workId: 42,
+          vote: TagFeedbackVote.like,
+          tags: ['tag'],
+        );
+        scope = 'a';
+        final clear = store.clearAndDisable();
+        scope = 'b';
+        await clear;
+        final state = (await store.inspectState()).state;
+        expect(state.enabled, isTrue);
+        expect(state.feedback.keys, contains(42));
+      },
+    );
   });
 
   group('storage.readBackupProperties SQLite feedback overlay', () {

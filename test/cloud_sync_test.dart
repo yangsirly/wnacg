@@ -3714,8 +3714,79 @@ void main() {
           findsNothing,
         );
         expect(find.byKey(const Key('cloud_sync_server_url')), findsOneWidget);
-        expect(find.byKey(const Key('cloud_sync_enabled')), findsOneWidget);
+        expect(
+          find.byKey(const Key('cloud_sync_custom_passphrase_card')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const Key('cloud_sync_enabled')), findsNothing);
         expect(find.text('reader'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'first-run setup hides active management controls and places custom passphrase card below server URL',
+      (tester) async {
+        final model = _FakeSyncModel(loggedIn: true, nicename: 'reader')
+          ..buckets = <CloudSyncBucketStatus>[
+            for (final name in cloudSyncBucketNames)
+              CloudSyncBucketStatus(
+                name: name,
+                label: cloudSyncBucketLabels[name] ?? name,
+                state: 'idle',
+                detail: '尚未同步',
+              ),
+          ];
+        await _pump(tester, model);
+
+        expect(find.byKey(const Key('cloud_sync_server_url')), findsOneWidget);
+        expect(
+          find.byKey(const Key('cloud_sync_custom_passphrase_card')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('cloud_sync_first_run_join_card')),
+          findsOneWidget,
+        );
+        expect(find.text('使用此口令开启'), findsOneWidget);
+        expect(find.text('随机生成'), findsOneWidget);
+        expect(find.text('用配对码加入'), findsOneWidget);
+        expect(find.text('用口令/恢复码恢复'), findsOneWidget);
+
+        // First-run setup omits premature management controls.
+        expect(find.byKey(const Key('cloud_sync_enabled')), findsNothing);
+        expect(
+          find.byKey(const Key('cloud_sync_pairing_section')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const Key('cloud_sync_pairing_existing_section')),
+          findsNothing,
+        );
+        expect(find.byKey(const Key('cloud_sync_now')), findsNothing);
+        expect(find.byKey(const Key('cloud_sync_restore')), findsNothing);
+        expect(
+          find.byKey(const Key('cloud_sync_readiness_hint')),
+          findsNothing,
+        );
+        expect(find.byKey(const Key('cloud_sync_sign_out')), findsNothing);
+        for (final name in cloudSyncBucketNames) {
+          expect(find.byKey(Key('cloud_sync_bucket_$name')), findsNothing);
+        }
+
+        // Custom passphrase card sits directly below server URL, above join card.
+        final urlBottom = tester
+            .getBottomLeft(find.byKey(const Key('cloud_sync_server_url')))
+            .dy;
+        final passphraseTop = tester
+            .getTopLeft(
+              find.byKey(const Key('cloud_sync_custom_passphrase_card')),
+            )
+            .dy;
+        final joinTop = tester
+            .getTopLeft(find.byKey(const Key('cloud_sync_first_run_join_card')))
+            .dy;
+        expect(passphraseTop, greaterThan(urlBottom));
+        expect(joinTop, greaterThan(passphraseTop));
       },
     );
 
@@ -3735,14 +3806,16 @@ void main() {
       await _pump(tester, model);
       expect(find.text('reader'), findsOneWidget);
       expect(
-        find.byKey(const Key('cloud_sync_pairing_section')),
+        find.byKey(const Key('cloud_sync_first_run_join_card')),
         findsOneWidget,
       );
       await tester.enterText(
         find.byKey(const Key('cloud_sync_server_url')),
         'http://bad.example',
       );
-      await tester.tap(find.byKey(const Key('cloud_sync_enabled')));
+      await tester.tap(
+        find.byKey(const Key('cloud_sync_random_recovery_shortcut')),
+      );
       await tester.pumpAndSettle();
       expect(find.textContaining('https://'), findsWidgets);
       expect(model.calls, isEmpty);
@@ -3750,10 +3823,15 @@ void main() {
         find.byKey(const Key('cloud_sync_server_url')),
         'https://sync.example',
       );
-      await tester.tap(find.byKey(const Key('cloud_sync_enabled')));
+      await tester.tap(
+        find.byKey(const Key('cloud_sync_random_recovery_shortcut')),
+      );
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('cloud_sync_recovery_code')), findsOneWidget);
       expect(find.text('我已保存恢复码'), findsOneWidget);
+      expect(find.byKey(const Key('cloud_sync_enabled')), findsNothing);
+      expect(find.byKey(const Key('cloud_sync_now')), findsNothing);
+      expect(find.byKey(const Key('cloud_sync_sign_out')), findsNothing);
       await tester.tap(find.byKey(const Key('cloud_sync_copy_recovery')));
       await tester.pumpAndSettle();
       expect(model.copied, isNotNull);
@@ -3765,6 +3843,11 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('cloud_sync_recovery_code')), findsNothing);
+      expect(find.byKey(const Key('cloud_sync_enabled')), findsOneWidget);
+      expect(
+        find.byKey(const Key('cloud_sync_pairing_section')),
+        findsOneWidget,
+      );
       expect(find.text('设置'), findsOneWidget);
       expect(find.text('阅读历史'), findsOneWidget);
       await tester.tap(find.byKey(const Key('cloud_sync_now')));
@@ -3799,6 +3882,8 @@ void main() {
       tester,
     ) async {
       final model = _FakeSyncModel(loggedIn: true, nicename: 'reader')
+        ..hasLocalKey = true
+        ..enabled = true
         ..busy = true;
       await _pump(tester, model);
       expect(
@@ -3837,9 +3922,13 @@ void main() {
     ) async {
       final model = _FakeSyncModel(loggedIn: true)
         ..enabled = true
+        ..hasLocalKey = true
         ..needsRecoveryConfirm = true;
       await _pump(tester, model);
       expect(find.textContaining('只展示一次'), findsOneWidget);
+      expect(find.byKey(const Key('cloud_sync_sign_out')), findsOneWidget);
+      expect(find.byKey(const Key('cloud_sync_enabled')), findsNothing);
+      expect(find.byKey(const Key('cloud_sync_now')), findsNothing);
     });
 
     test(
@@ -4007,11 +4096,38 @@ void main() {
     );
 
     testWidgets(
-      'disables sync and restore with inline readiness hint until enabled and recovery confirmed',
+      'paused management state keeps switch and disables sync/restore with readiness hint until resumed',
       (tester) async {
-        final model = _FakeSyncModel(loggedIn: true, nicename: 'reader');
+        final model = _FakeSyncModel(loggedIn: true, nicename: 'reader')
+          ..serverUrl = 'https://sync.example'
+          ..hasLocalKey = true
+          ..confirmed = true
+          ..enabled = false
+          ..buckets = <CloudSyncBucketStatus>[
+            for (final name in cloudSyncBucketNames)
+              CloudSyncBucketStatus(
+                name: name,
+                label: cloudSyncBucketLabels[name] ?? name,
+                state: 'idle',
+                detail: '尚未同步',
+              ),
+          ];
         await _pump(tester, model);
 
+        expect(find.byKey(const Key('cloud_sync_enabled')), findsOneWidget);
+        expect(
+          find.byKey(const Key('cloud_sync_custom_passphrase_card')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const Key('cloud_sync_pairing_section')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('cloud_sync_bucket_settings')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const Key('cloud_sync_sign_out')), findsOneWidget);
         expect(
           tester
               .widget<FilledButton>(find.byKey(const Key('cloud_sync_now')))
@@ -4032,32 +4148,10 @@ void main() {
         );
         expect(find.textContaining('开启云同步'), findsWidgets);
 
-        model
-          ..enabled = true
-          ..needsRecoveryConfirm = true
-          ..recoveryCode = 'WNCG-1111';
-        model.notifyListeners();
-        await tester.pump();
+        await tester.tap(find.byKey(const Key('cloud_sync_enabled')));
+        await tester.pumpAndSettle();
 
-        expect(
-          tester
-              .widget<FilledButton>(find.byKey(const Key('cloud_sync_now')))
-              .onPressed,
-          isNull,
-        );
-        expect(
-          tester
-              .widget<OutlinedButton>(
-                find.byKey(const Key('cloud_sync_restore')),
-              )
-              .onPressed,
-          isNull,
-        );
-        expect(find.textContaining('保存恢复码'), findsWidgets);
-
-        await model.confirmRecoverySaved();
-        await tester.pump();
-
+        expect(model.enabled, isTrue);
         expect(
           tester
               .widget<FilledButton>(find.byKey(const Key('cloud_sync_now')))
@@ -4076,6 +4170,89 @@ void main() {
           find.byKey(const Key('cloud_sync_readiness_hint')),
           findsNothing,
         );
+      },
+    );
+
+    testWidgets(
+      'shared masked passphrase fields obscure by default and toggle with consistent visibility icons',
+      (tester) async {
+        // 1. First-run setup: custom passphrase + recovery input both obscured by default.
+        final setupModel = _FakeSyncModel(loggedIn: true, nicename: 'reader');
+        await _pump(tester, setupModel);
+
+        Future<void> verifyMaskedField({
+          required Key fieldKey,
+          required Key toggleKey,
+        }) async {
+          TextField field() => tester.widget<TextField>(find.byKey(fieldKey));
+          IconButton toggle() =>
+              tester.widget<IconButton>(find.byKey(toggleKey));
+
+          expect(field().obscureText, isTrue);
+          expect(toggle().tooltip, '显示口令');
+          expect((toggle().icon as Icon).icon, Icons.visibility_outlined);
+
+          await tester.tap(find.byKey(toggleKey));
+          await tester.pump();
+          expect(field().obscureText, isFalse);
+          expect(toggle().tooltip, '隐藏口令');
+          expect((toggle().icon as Icon).icon, Icons.visibility_off_outlined);
+
+          await tester.tap(find.byKey(toggleKey));
+          await tester.pump();
+          expect(field().obscureText, isTrue);
+          expect(toggle().tooltip, '显示口令');
+          expect((toggle().icon as Icon).icon, Icons.visibility_outlined);
+        }
+
+        await verifyMaskedField(
+          fieldKey: const Key('cloud_sync_custom_passphrase_input'),
+          toggleKey: const Key(
+            'cloud_sync_custom_passphrase_toggle_visibility',
+          ),
+        );
+        await verifyMaskedField(
+          fieldKey: const Key('cloud_sync_recovery_input'),
+          toggleKey: const Key('cloud_sync_recovery_toggle_visibility'),
+        );
+
+        // 2. Decrypt error recovery card: mismatch input uses the exact same convention.
+        setupModel
+          ..hasLocalKey = true
+          ..enabled = true
+          ..confirmed = true
+          ..error = '密文已被篡改或密钥不正确';
+        setupModel.notifyListeners();
+        await tester.pumpAndSettle();
+        await verifyMaskedField(
+          fieldKey: const Key('cloud_sync_mismatch_recovery_input'),
+          toggleKey: const Key('cloud_sync_mismatch_toggle_visibility'),
+        );
+      },
+    );
+
+    test(
+      'CloudSyncController.hasLocalKey reflects local key presence across setup, pause, and sign-out',
+      () async {
+        final rig = _Rig();
+        await rig.controller.load();
+        expect(rig.controller.hasLocalKey, isFalse);
+        expect(rig.controller.enabled, isFalse);
+
+        await rig.controller.setServerUrl('https://sync.example');
+        await rig.controller.enableWithRecoveryCode('CustomPass2026!');
+        expect(rig.controller.hasLocalKey, isTrue);
+        expect(rig.controller.enabled, isTrue);
+
+        // Pausing keeps the local key intact.
+        await rig.controller.setEnabled(false);
+        expect(rig.controller.enabled, isFalse);
+        expect(rig.controller.hasLocalKey, isTrue);
+
+        // Signing out clears the local key.
+        await rig.controller.signOut();
+        expect(rig.controller.enabled, isFalse);
+        expect(rig.controller.hasLocalKey, isFalse);
       },
     );
 
@@ -5275,6 +5452,9 @@ class _FakeSyncModel extends CloudSyncScreenModel {
   bool enabled = false;
 
   @override
+  bool hasLocalKey = false;
+
+  @override
   bool busy = false;
 
   @override
@@ -5337,6 +5517,9 @@ class _FakeSyncModel extends CloudSyncScreenModel {
       return;
     }
     enabled = value;
+    if (value) {
+      hasLocalKey = true;
+    }
     if (value && !confirmed) {
       recoveryCode = 'WNCG-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH';
       needsRecoveryConfirm = true;
@@ -5387,6 +5570,10 @@ class _FakeSyncModel extends CloudSyncScreenModel {
   @override
   Future<void> signOut() async {
     calls.add('signOut');
+    enabled = false;
+    hasLocalKey = false;
+    recoveryCode = null;
+    needsRecoveryConfirm = false;
     notifyListeners();
   }
 

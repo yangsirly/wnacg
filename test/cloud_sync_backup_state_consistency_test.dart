@@ -18,7 +18,6 @@ import 'package:wnacg/backend/portable_property_registry.dart';
 import 'package:wnacg/backend/storage.dart' as storage;
 import 'package:wnacg/lab/discover/creator_watch.dart';
 import 'package:wnacg/lab/discover/discover_models.dart';
-import 'package:wnacg/lab/recommend/discovery_state_codec.dart';
 import 'package:wnacg/lab/recommend/discovery_state_store.dart';
 
 import 'support/cloud_sync_fakes.dart';

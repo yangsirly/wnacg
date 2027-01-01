@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show SystemNavigator;
 import 'package:wnacg/basic/commons.dart' show defaultToast;
 import 'package:wnacg/configs/feed_network.dart';
+import 'package:wnacg/configs/versions.dart';
 import 'package:wnacg/configs/themes.dart'
     show appAccentColor, simpleModeEnabled;
 import 'package:wnacg/screens/browser_screen.dart';
@@ -60,6 +61,9 @@ class _AppScreenState extends State<AppScreen> {
   void initState() {
     super.initState();
     unawaited(feedNetwork.ensureInitialized());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(checkAndPromptStartupUpdate(context));
+    });
     _currentIndex = widget.initialIndex.clamp(0, _tabCount - 1);
     _pages[_currentIndex] = _createTab(_currentIndex);
   }

@@ -6,7 +6,6 @@ import 'package:wnacg/backend/site.dart';
 import 'title_match.dart';
 
 const String favoriteImportCheckpointKey = 'favorite_import_checkpoint_v1';
-const String favoriteBatchCheckpointKey = 'favorite_batch_checkpoint_v1';
 
 /// Gap between site writes and searches. Inside the 1–1.5s window.
 const Duration favoriteImportGap = Duration(milliseconds: 1200);

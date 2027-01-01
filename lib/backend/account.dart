@@ -633,6 +633,8 @@ class _HttpResult {
 }
 
 class _DiscoveredOriginRoutes {
+  // Origin-local and discarded on session changes. Never used to prove login.
+  bool loginVerified = false;
   Uri? favoritesListUri;
   Uri? favoritesManageUri;
   final Map<int, Uri> partitionUris = <int, Uri>{};
@@ -712,17 +714,6 @@ class AccountService {
        _clientFactory = clientFactory ?? createDohAwareHttpClient,
        _timeout = timeout,
        _userAgent = userAgent;
-
-  /// Clears in-memory discovered route caches (does not alter persisted cookies).
-  void clearRouteCache([String? host]) {
-    if (host == null) {
-      _routeCache.clear();
-      return;
-    }
-    try {
-      _routeCache.remove(normalizeHttpsOrigin(host));
-    } catch (_) {}
-  }
 
   /// Closes and discards any internally owned [http.Client] so the next
   /// request lazily creates a fresh client (for example after a DoH change).
@@ -998,6 +989,7 @@ class AccountService {
 
   Future<LoginUser> _loginUser({required String host}) async {
     final origin = normalizeHttpsOrigin(host);
+    _existingCacheFor(origin)?.loginVerified = false;
     final String cookie;
     try {
       cookie = await _requireStoredCookie(origin);
@@ -1021,6 +1013,7 @@ class AccountService {
       rethrow;
     }
     _ensurePinnedSessionCurrent();
+    _cacheFor(origin).loginVerified = true;
     final nextScope = _deriveAccountScopeHash(verified);
     _persistedAccountScopeHash = nextScope;
     await _persistAccountScope(nextScope);
@@ -1294,6 +1287,7 @@ class AccountService {
     final initialOutcome = await runSiteHtmlParse(
       _parseFavoriteBasePageTask,
       _FavoriteBasePageParseRequest(
+        loginVerified: _existingCacheFor(origin)?.loginVerified ?? false,
         body: entry.result.body,
         pageUri: entry.result.uri,
         originUri: originUri,
@@ -1332,7 +1326,7 @@ class AccountService {
         final targetResult = await _sendAuthenticated(
           originUri: originUri,
           initialUri: partitionUri,
-          cookieHeader: cookie,
+          cookieHeader: entry.result.effectiveCookie,
           method: 'GET',
           referer: favPageUri.toString(),
           tagFavoriteListIssue: true,
@@ -3464,6 +3458,7 @@ class _FavoriteListParseOutcome {
 }
 
 class _FavoriteBasePageParseRequest {
+  final bool loginVerified;
   final String body;
   final Uri pageUri;
   final Uri originUri;
@@ -3478,6 +3473,7 @@ class _FavoriteBasePageParseRequest {
   final bool checkAuthGuards;
 
   const _FavoriteBasePageParseRequest({
+    required this.loginVerified,
     required this.body,
     required this.pageUri,
     required this.originUri,
@@ -3664,7 +3660,7 @@ _ParsedPartitionsResult _parsePartitionsFromDocument({
   final cachePartitionUris = <int, Uri>{};
 
   for (final anchor in doc.querySelectorAll('a[href]')) {
-    if (_isInsidePaginationContainer(anchor)) {
+    if (_isInsidePaginationContainer(anchor) || _isGridAction(anchor)) {
       continue;
     }
     final href = anchor.attributes['href']?.trim();
@@ -3756,6 +3752,7 @@ _ParsedPartitionsResult _parsePartitionsFromDocument({
   // Keep existing selector options visible. Numeric <option> values are only
   // navigable when an authoritative same-folder URL/form template exists.
   for (final select in doc.querySelectorAll('select')) {
+    if (_isGridAction(select)) continue;
     final selectName = select.attributes['name']?.trim() ?? '';
     final name = selectName.toLowerCase();
     if (!name.contains('fav') &&
@@ -4003,6 +4000,7 @@ _parseFavoriteListDocument({
 }
 
 bool _canFallbackToDesktopFavoriteListDoc({
+  required bool verifiedAllShelfShell,
   required dom.Document doc,
   required Uri pageUri,
   required String rawBody,
@@ -4055,6 +4053,14 @@ bool _canFallbackToDesktopFavoriteListDoc({
   if (_looksLikeErrorOrMaintenanceDocument(doc, rawBody)) {
     return false;
   }
+  // A verified session can receive a mobile shell without user or list
+  // markers. Only probe the canonical all-shelf URL, never infer an empty list.
+  if (verifiedAllShelfShell &&
+      expectedPage == 1 &&
+      partitionId == 0 &&
+      pageUri == originUri.resolve(verifiedFavoritesPath)) {
+    return true;
+  }
   final hasAuthSignal =
       hasLogout ||
       _extractNicename(doc, pageUri: pageUri, originUri: originUri) != null;
@@ -4078,6 +4084,7 @@ bool _canFallbackToDesktopFavoriteListDoc({
 }
 
 _FavoriteListParseOutcome _analyzeFavoriteListDocument({
+  bool loginVerified = false,
   required dom.Document doc,
   required Uri pageUri,
   required String rawBody,
@@ -4116,6 +4123,9 @@ _FavoriteListParseOutcome _analyzeFavoriteListDocument({
         allowDesktopFallback &&
         !verifySelectedFolder &&
         _canFallbackToDesktopFavoriteListDoc(
+          verifiedAllShelfShell: loginVerified &&
+              mobileError._favoriteListIssue ==
+                  _FavoriteListIssue.noRecognizedListOrCards,
           doc: doc,
           pageUri: pageUri,
           rawBody: rawBody,
@@ -4683,6 +4693,7 @@ _FavoriteBasePageParseOutcome _analyzeFavoriteBaseDocument({
       ? effectivePartitionUri!
       : request.pageUri;
   final listOutcome = _analyzeFavoriteListDocument(
+    loginVerified: request.loginVerified,
     doc: doc,
     pageUri: request.pageUri,
     rawBody: request.body,
@@ -5679,6 +5690,7 @@ bool _isVerifiedSelectedFavoritePageFromDoc({
   }
 
   for (final link in doc.querySelectorAll('a[href]')) {
+    if (_isGridAction(link)) continue;
     final target = _tryResolveSameOrigin(
       uri,
       link.attributes['href']!,
@@ -5734,6 +5746,7 @@ bool _isVerifiedSelectedFavoritePageFromDoc({
   }
 
   for (final select in doc.querySelectorAll('select')) {
+    if (_isGridAction(select)) continue;
     final name = (select.attributes['name'] ?? '').trim().toLowerCase();
     if (!_favoritePartitionQueryKeys.contains(name) &&
         !name.contains('fav') &&
@@ -6119,6 +6132,15 @@ bool _isInExcludedFavoriteRegion(dom.Element el) {
       return true;
     }
     current = current.parent;
+  }
+  return false;
+}
+
+// Action labels and move targets are not navigation. Keep the separate
+// .wn-fav-cat links available when the shelf has no folder bar.
+bool _isGridAction(dom.Element element) {
+  for (dom.Element? node = element; node != null; node = node.parent) {
+    if (node.classes.contains('wn-fav-acts')) return true;
   }
   return false;
 }
@@ -6699,6 +6721,7 @@ bool _isInMobileEnvelope(dom.Element anchor, {required bool hasFavoritesList}) {
         _isExcludedFavoriteRegionElement(current)) {
       return false;
     }
+    if (current.classes.contains('wn-fav-card')) return true;
     if (tag == 'div' &&
         _hasClassIgnoreCase(current, 'itembox') &&
         _isInsideMobileFavoritesShelf(current)) {
@@ -6806,11 +6829,74 @@ bool _collectMobileDeleteAttrSignals(
   return true;
 }
 
+_MobileCardMatch? _validateShelfGridCard(
+  dom.Element card, {
+  required Uri pageUri,
+  required Uri originUri,
+}) {
+  final grid = card.parent;
+  if (grid == null ||
+      grid.id != 'wn-fav-grid' ||
+      !grid.classes.contains('wn-fav-grid') ||
+      grid.parent?.id != 'wn-fav') {
+    return null;
+  }
+  int? comicId;
+  for (final selector in const ['a.wn-fav-cover', '.wn-fav-info a.wn-fav-title']) {
+    final links = card.querySelectorAll(selector);
+    if (links.length != 1 || _isInExcludedFavoriteRegion(links.single)) {
+      return null;
+    }
+    final href = links.single.attributes['href']?.trim() ?? '';
+    final uri = _tryResolveSameOrigin(pageUri, href, originUri);
+    final id = uri == null ? null : _extractComicAid(uri.path);
+    if (id == null || id <= 0 || (comicId != null && comicId != id)) {
+      return null;
+    }
+    comicId = id;
+  }
+  final id = comicId!;
+  final declared = card.attributes['data-aid'];
+  if (declared != null && int.tryParse(declared) != id) return null;
+
+  // data-aid and the checkbox identify the work, never the favorite record.
+  // Keep a readable card when the action target cannot be confirmed.
+  final readOnly = (comicId: id, favId: 0, favRecordId: 0);
+  final aids = <int>{};
+  final records = <int>{};
+  for (final action in card.querySelectorAll('.wn-fav-acts a, .wn-fav-acts button')) {
+    final href = action.attributes['href'] ?? '';
+    if (_extractComicAid(href) != null) {
+      final uri = _tryResolveSameOrigin(pageUri, href, originUri);
+      if (uri == null || _extractComicAid(uri.path) != id) return readOnly;
+    }
+    if (_isInExcludedFavoriteRegion(action) ||
+        !_collectMobileDeleteAttrSignals(
+          action,
+          pageUri: pageUri,
+          originUri: originUri,
+          explicitDeleteIds: aids,
+          explicitRecordIds: records,
+          onGenericJs: () => false,
+        )) {
+      return readOnly;
+    }
+  }
+  return (
+    comicId: id,
+    favId: aids.singleOrNull ?? 0,
+    favRecordId: records.singleOrNull ?? 0,
+  );
+}
+
 _MobileCardMatch? _validateMobileFavoriteCard(
   dom.Element card, {
   required Uri pageUri,
   required Uri originUri,
 }) {
+  if (card.classes.contains('wn-fav-card')) {
+    return _validateShelfGridCard(card, pageUri: pageUri, originUri: originUri);
+  }
   if (!_isInsideMobileFavoritesShelf(card)) {
     return null;
   }
@@ -6949,6 +7035,12 @@ _findConfirmedMobileFavoriteCard(
         tag == 'html' ||
         _isExcludedFavoriteRegionElement(current)) {
       return null;
+    }
+    if (tag == 'div' && current.classes.contains('wn-fav-card')) {
+      card = current;
+      inCardSlot = anchor.classes.contains('wn-fav-cover') ||
+          anchor.classes.contains('wn-fav-title');
+      break;
     }
     if (_hasClassIgnoreCase(current, 'itemimg') ||
         _hasClassIgnoreCase(current, 'itemtxt')) {
@@ -7358,6 +7450,17 @@ bool _docContainsVerifiedDeleteFavId(
 }
 
 String _extractComicTitle(dom.Element container, dom.Element primaryAnchor) {
+  if (container.classes.contains('wn-fav-card')) {
+    final title = container.querySelector('.wn-fav-info a.wn-fav-title');
+    final full = _cleanLabel(title?.attributes['title'] ?? '');
+    if (full.isNotEmpty) return full;
+    final text = _cleanLabel(title?.text ?? '');
+    if (text.isNotEmpty) return text;
+    final cover = container.querySelector('a.wn-fav-cover');
+    final label = _cleanLabel(cover?.attributes['title'] ?? '');
+    if (label.isNotEmpty) return label;
+    return _cleanLabel(cover?.querySelector('img')?.attributes['alt'] ?? '');
+  }
   if (_hasClassIgnoreCase(container, 'itembox')) {
     String? titleFallback;
     for (final a in container.querySelectorAll('a[href]')) {
@@ -7433,7 +7536,9 @@ String _extractComicCover(
   Uri originUri, {
   Uri? pageUri,
 }) {
-  final imgs = container.querySelectorAll('img');
+  final imgs = container.querySelectorAll(
+    container.classes.contains('wn-fav-card') ? 'a.wn-fav-cover img' : 'img',
+  );
   final orderedImgs =
       (_hasClassIgnoreCase(container, 'itembox') && imgs.length > 1)
       ? <dom.Element>[
@@ -7616,6 +7721,7 @@ String _favoriteFolderTemplateKey(Uri uri) {
 }
 
 bool _isIgnoredPaginationAnchor(dom.Element anchor) {
+  if (_isGridAction(anchor)) return true;
   return _isInExcludedFavoriteRegion(anchor) &&
       !_isInsidePaginationContainer(anchor);
 }

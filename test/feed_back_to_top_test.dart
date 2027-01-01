@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert' show utf8;
 import 'dart:io';
 
@@ -204,7 +203,10 @@ void main() {
       find.byType(Scrollable),
     );
     return scrollables.firstWhere(
-      (s) => s.widget.axisDirection == AxisDirection.down,
+      // The outgoing feed skeleton remains mounted during the cross-fade.
+      (s) =>
+          s.widget.axisDirection == AxisDirection.down &&
+          s.position.physics.shouldAcceptUserOffset(s.position),
     );
   }
 

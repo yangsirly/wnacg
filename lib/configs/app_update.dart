@@ -163,6 +163,8 @@ class AppUpdateRelease {
     required this.checksumUri,
     required this.apkName,
     required this.apkSize,
+    this.releaseNotes = '',
+    this.isCritical = false,
   });
 
   final ReleaseVersion version;
@@ -172,6 +174,138 @@ class AppUpdateRelease {
   final Uri checksumUri;
   final String apkName;
   final int? apkSize;
+  final String releaseNotes;
+  final bool isCritical;
+
+  // Android requires a higher versionCode even when versionName increases.
+  bool isNewerThan(ReleaseVersion installed) =>
+      (installed.build == 0 || version.build > installed.build) &&
+      version.compareTo(installed) > 0;
+
+  String toCache(AppChannel channel) => jsonEncode({
+    'channel': channel.name,
+    'tag': tagName,
+    'title': releaseName,
+    'notes': releaseNotes,
+    'critical': isCritical,
+    'apk': apkUri.toString(),
+    'checksum': checksumUri.toString(),
+    'name': apkName,
+    'size': apkSize,
+  });
+
+  factory AppUpdateRelease.fromCache(String raw, AppChannel channel) {
+    final data = jsonDecode(raw) as Map<String, dynamic>;
+    final tag = data['tag'] as String;
+    final name = data['name'] as String;
+    if (data['channel'] != channel.name ||
+        name.contains('/') ||
+        name.contains('\\') ||
+        !(channel == AppChannel.beta
+            ? _isBetaArm64Apk(name)
+            : _isStableArm64Apk(name))) {
+      throw const FormatException('更新缓存无效');
+    }
+    return AppUpdateRelease(
+      version: ReleaseVersion.parse(tag),
+      tagName: tag,
+      releaseName: data['title'] as String,
+      releaseNotes: data['notes'] as String,
+      isCritical: data['critical'] as bool,
+      apkUri: _validatedAssetUri(data['apk'] as String),
+      checksumUri: _validatedAssetUri(data['checksum'] as String),
+      apkName: name,
+      apkSize: data['size'] as int?,
+    );
+  }
+}
+
+bool isCriticalUpdate(String title, Object? body) {
+  final notes = body is String ? body : '';
+  return RegExp(
+        r'<!--\s*wnacg-update:\s*critical\s*-->',
+        caseSensitive: false,
+      ).hasMatch(notes) ||
+      RegExp(
+        r'\[(?:重要修复|严重修复|critical)\]|【(?:重要修复|严重修复)】|紧急修复',
+        caseSensitive: false,
+      ).hasMatch('$title\n$notes');
+}
+
+/// Converts a GitHub Releases Markdown `body` into bounded plain text suitable
+/// for displaying in mobile dialogs and Settings cards.
+String sanitizeReleaseNotes(
+  Object? rawBody, {
+  bool preserveBold = false,
+  int maxChars = 1500,
+  int maxLines = 24,
+}) {
+  if (rawBody is! String) return '';
+  var text = rawBody.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+  if (text.trim().isEmpty) return '';
+
+  // Strip HTML comments and simple HTML tags.
+  text = text.replaceAll(RegExp(r'<!--[\s\S]*?-->'), '');
+  text = text.replaceAll(RegExp(r'<[^>]+>'), '');
+
+  // Convert Markdown links [label](url) and images ![alt](url) to plain text.
+  text = text.replaceAllMapped(
+    RegExp(r'!?\[([^\]]*)\]\([^)]*\)'),
+    (match) => match.group(1) ?? '',
+  );
+
+  // Strip fenced code block markers while preserving inner lines.
+  text = text.replaceAll(RegExp(r'^```[^\n]*\n?', multiLine: true), '');
+
+  final cleanedLines = <String>[];
+  var previousBlank = false;
+  var truncated = false;
+
+  for (final rawLine in text.split('\n')) {
+    var line = rawLine.trimRight();
+    final trimmed = line.trim();
+    if (trimmed.isEmpty) {
+      if (cleanedLines.isNotEmpty && !previousBlank) {
+        cleanedLines.add('');
+        previousBlank = true;
+      }
+      continue;
+    }
+    previousBlank = false;
+    // Strip leading heading hashes and blockquote markers.
+    line = trimmed.replaceFirst(RegExp(r'^#{1,6}\s+'), '');
+    line = line.replaceFirst(RegExp(r'^>\s*'), '');
+    // Normalize list bullets to a clean dot.
+    line = line.replaceFirst(RegExp(r'^[-*+]\s+'), '• ');
+    // Strip inline Markdown emphasis / code ticks.
+    if (!preserveBold) line = line.replaceAll('**', '');
+    line = line
+        .replaceAll('__', '')
+        .replaceAll('~~', '')
+        .replaceAll('`', '')
+        .trim();
+    if (line.isEmpty) continue;
+    if (cleanedLines.length >= maxLines) {
+      truncated = true;
+      break;
+    }
+    cleanedLines.add(line);
+  }
+
+  while (cleanedLines.isNotEmpty && cleanedLines.last.isEmpty) {
+    cleanedLines.removeLast();
+  }
+  if (cleanedLines.isEmpty) return '';
+
+  var result = cleanedLines.join('\n');
+  if (result.length > maxChars) {
+    result = result.substring(0, maxChars).trimRight();
+    truncated = true;
+  }
+  if (truncated && !result.endsWith('…')) {
+    result = '$result…';
+  }
+  return result;
 }
 
 enum AppInstallResult { started, needsUnknownSourcesPermission }
@@ -325,13 +459,7 @@ class AppUpdateService {
       throw const AppUpdateException('更新信息格式无效');
     }
     final release = _parseRelease(decoded);
-    final current = await (_versionReader?.call() ?? _currentVersion());
-    // Android requires versionCode to increase even when versionName increases.
-    // A build-less tag cannot prove that it is safe for a known installed build.
-    if (current.build > 0 && release.version.build <= current.build) {
-      return null;
-    }
-    return release.version.compareTo(current) > 0 ? release : null;
+    return release.isNewerThan(await installedVersion()) ? release : null;
   }
 
   Future<AppUpdateRelease?> _checkForBetaUpdate() async {
@@ -367,11 +495,7 @@ class AppUpdateService {
     }
     if (best == null) return null;
 
-    final current = await (_versionReader?.call() ?? _currentVersion());
-    if (current.build > 0 && best.version.build <= current.build) {
-      return null;
-    }
-    return best.version.compareTo(current) > 0 ? best : null;
+    return best.isNewerThan(await installedVersion()) ? best : null;
   }
 
   Future<AppUpdateDownloadResult> downloadOrReuseVerifiedApk(
@@ -599,6 +723,9 @@ class AppUpdateService {
     }
   }
 
+  Future<ReleaseVersion> installedVersion() =>
+      _versionReader?.call() ?? _currentVersion();
+
   Future<ReleaseVersion> _currentVersion() async {
     final info = await _readAndroidAppInfo();
     if (info != null) {
@@ -680,6 +807,8 @@ class AppUpdateService {
       checksumUri: checksumUri,
       apkName: apk.name,
       apkSize: apk.size,
+      releaseNotes: sanitizeReleaseNotes(json['body'], preserveBold: true),
+      isCritical: isCriticalUpdate(releaseName, json['body']),
     );
   }
 

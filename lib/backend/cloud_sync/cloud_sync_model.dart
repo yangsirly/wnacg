@@ -47,6 +47,7 @@ abstract class CloudSyncScreenModel extends ChangeNotifier {
   String? get nicename;
   String get serverUrl;
   bool get enabled;
+  bool get hasLocalKey;
   bool get busy;
   String? get recoveryCode;
   bool get needsRecoveryConfirm;

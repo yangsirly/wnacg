@@ -61,6 +61,13 @@ const Key searchExclusionTemplateStripKey = Key(
 const Key searchExclusionManageTemplatesKey = Key(
   'SEARCH_EXCLUSION_MANAGE_TEMPLATES',
 );
+const Key searchExclusionMenuButtonKey = Key('SEARCH_EXCLUSION_MENU_BUTTON');
+const Key searchExclusionManageTemplatesMenuItemKey = Key(
+  'SEARCH_EXCLUSION_MANAGE_TEMPLATES_MENU_ITEM',
+);
+const Key searchExclusionAdjustPreferencesMenuItemKey = Key(
+  'SEARCH_EXCLUSION_ADJUST_PREFERENCES_MENU_ITEM',
+);
 const Key searchExclusionImportPreferencesChipKey = Key(
   'SEARCH_EXCLUSION_IMPORT_PREFERENCES_CHIP',
 );
@@ -90,6 +97,13 @@ const Key searchNumericDirectJumpBannerKey = Key(
   'SEARCH_NUMERIC_DIRECT_JUMP_BANNER',
 );
 const Key searchBackToTopButtonKey = Key('SEARCH_BACK_TO_TOP_BUTTON');
+
+enum _ExclusionMenuAction {
+  saveTemplate,
+  saveToPreferences,
+  manageTemplates,
+  adjustPreferences,
+}
 
 final RegExp _positiveDigitsPattern = RegExp(r'^\d+$');
 
@@ -441,31 +455,6 @@ class _SearchScreenState extends State<SearchScreen> {
     return _excludedTags
         .where((tag) => !existing.contains(tagKey(tag)))
         .toList(growable: false);
-  }
-
-  void _importPreferenceExcludedTags() {
-    final prefTags = _activePreferenceExcludedTags;
-    if (prefTags.isEmpty) {
-      return;
-    }
-    final merged = normalizeExcludedTags(<String>[
-      ..._excludedTags,
-      ...prefTags,
-    ]);
-    if (merged.length == _excludedTags.length &&
-        List<int>.generate(
-          merged.length,
-          (i) => i,
-        ).every((i) => merged[i] == _excludedTags[i])) {
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        const SnackBar(
-          content: Text('已包含全部阅读偏好排除标签'),
-          duration: Duration(seconds: 2),
-        ),
-      );
-      return;
-    }
-    _applyExclusionUpdate(merged);
   }
 
   @override
@@ -1567,7 +1556,7 @@ class _SearchScreenState extends State<SearchScreen> {
         children: [
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+            padding: EdgeInsets.fromLTRB(12, 8, 12, templates.isEmpty ? 8 : 4),
             child: Row(
               children: [
                 for (final tag in _excludedTags) ...[
@@ -1651,230 +1640,267 @@ class _SearchScreenState extends State<SearchScreen> {
                     ),
                   ),
                 ),
-                if (_excludedTags.isNotEmpty) ...[
-                  const SizedBox(width: 8),
-                  Material(
-                    key: searchExclusionSaveTemplateChipKey,
-                    color: colors.surface,
-                    shape: StadiumBorder(
-                      side: BorderSide(color: colors.outlineVariant),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: InkWell(
-                      onTap: () => unawaited(
-                        showSaveExclusionTemplateDialog(
-                          context,
-                          tags: _excludedTags,
-                        ),
-                      ),
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(minHeight: 40),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 6,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.bookmark_border_rounded,
-                                size: 15,
-                                color: colors.onSurfaceVariant,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                '存为模板',
-                                style: theme.textTheme.labelMedium?.copyWith(
-                                  color: colors.onSurface,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-                if (recommendEnabled && prefExcludedTags.isNotEmpty) ...[
-                  const SizedBox(width: 8),
-                  Material(
-                    key: searchExclusionImportPreferencesChipKey,
-                    color: colors.surface,
-                    shape: StadiumBorder(
+                const SizedBox(width: 8),
+                Material(
+                  key: searchExclusionMenuButtonKey,
+                  color: colors.surface,
+                  shape: StadiumBorder(side: BorderSide(color: colors.primary)),
+                  clipBehavior: Clip.antiAlias,
+                  child: PopupMenuButton<_ExclusionMenuAction>(
+                    tooltip: '模板与偏好',
+                    position: PopupMenuPosition.under,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
                       side: BorderSide(
-                        color: colors.primary.withValues(alpha: 0.5),
+                        color: colors.outlineVariant.withValues(alpha: 0.6),
                       ),
                     ),
-                    clipBehavior: Clip.antiAlias,
-                    child: InkWell(
-                      onTap: _importPreferenceExcludedTags,
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(minHeight: 40),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 6,
+                    onSelected: (_ExclusionMenuAction action) {
+                      switch (action) {
+                        case _ExclusionMenuAction.saveTemplate:
+                          unawaited(
+                            showSaveExclusionTemplateDialog(
+                              context,
+                              tags: _excludedTags,
+                            ),
+                          );
+                        case _ExclusionMenuAction.saveToPreferences:
+                          unawaited(
+                            addExcludedTagsToRecommendWithUndo(
+                              context,
+                              tags: unsavedToPreferences,
+                              controller: _recommendController,
+                            ),
+                          );
+                        case _ExclusionMenuAction.manageTemplates:
+                          unawaited(showManageExclusionTemplatesSheet(context));
+                        case _ExclusionMenuAction.adjustPreferences:
+                          openReadingPreferencesScreen(context);
+                      }
+                    },
+                    itemBuilder: (BuildContext menuContext) {
+                      final menuTheme = Theme.of(menuContext);
+                      final menuColors = menuTheme.colorScheme;
+                      final prefStatusText = !recommendEnabled
+                          ? '阅读偏好未开启'
+                          : prefExcludedTags.isNotEmpty
+                          ? '已自动套用 ${prefExcludedTags.length} 条阅读偏好'
+                          : '已开启阅读偏好（暂无排除标签）';
+                      return <PopupMenuEntry<_ExclusionMenuAction>>[
+                        if (_excludedTags.isNotEmpty)
+                          PopupMenuItem<_ExclusionMenuAction>(
+                            key: searchExclusionSaveTemplateChipKey,
+                            value: _ExclusionMenuAction.saveTemplate,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 4),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '存为模板',
+                                    style: menuTheme.textTheme.bodyMedium
+                                        ?.copyWith(
+                                          fontWeight: FontWeight.w500,
+                                          color: menuColors.onSurface,
+                                        ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '保存为本地快捷模板',
+                                    style: menuTheme.textTheme.labelSmall
+                                        ?.copyWith(
+                                          color: menuColors.onSurfaceVariant,
+                                        ),
+                                  ),
+                                ],
+                              ),
+                            ),
                           ),
+                        if (unsavedToPreferences.isNotEmpty)
+                          PopupMenuItem<_ExclusionMenuAction>(
+                            key: searchExclusionSaveToPreferencesChipKey,
+                            value: _ExclusionMenuAction.saveToPreferences,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 4),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '存到阅读偏好',
+                                    style: menuTheme.textTheme.bodyMedium
+                                        ?.copyWith(
+                                          fontWeight: FontWeight.w500,
+                                          color: menuColors.onSurface,
+                                        ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '全局隐藏，自动生效',
+                                    style: menuTheme.textTheme.labelSmall
+                                        ?.copyWith(
+                                          color: menuColors.onSurfaceVariant,
+                                        ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        PopupMenuItem<_ExclusionMenuAction>(
+                          key: searchExclusionManageTemplatesMenuItemKey,
+                          value: _ExclusionMenuAction.manageTemplates,
+                          child: Text(
+                            '管理模板',
+                            style: menuTheme.textTheme.bodyMedium?.copyWith(
+                              fontWeight: FontWeight.w500,
+                              color: menuColors.onSurface,
+                            ),
+                          ),
+                        ),
+                        const PopupMenuDivider(height: 1),
+                        PopupMenuItem<_ExclusionMenuAction>(
+                          key: searchExclusionAdjustPreferencesMenuItemKey,
+                          value: _ExclusionMenuAction.adjustPreferences,
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(Icons.tune, size: 15, color: colors.primary),
-                              const SizedBox(width: 4),
-                              Text(
-                                '套用偏好排除 (${prefExcludedTags.length})',
-                                style: theme.textTheme.labelMedium?.copyWith(
-                                  color: colors.primary,
+                              Expanded(
+                                child: Text(
+                                  prefStatusText,
+                                  style: menuTheme.textTheme.labelSmall
+                                      ?.copyWith(
+                                        color: menuColors.onSurfaceVariant,
+                                      ),
                                 ),
+                              ),
+                              const SizedBox(width: 12),
+                              Text(
+                                '调整偏好',
+                                style: menuTheme.textTheme.labelMedium
+                                    ?.copyWith(
+                                      color: menuColors.primary,
+                                      fontWeight: FontWeight.w500,
+                                    ),
                               ),
                             ],
                           ),
                         ),
-                      ),
-                    ),
-                  ),
-                ],
-                if (unsavedToPreferences.isNotEmpty) ...[
-                  const SizedBox(width: 8),
-                  Material(
-                    key: searchExclusionSaveToPreferencesChipKey,
-                    color: colors.surface,
-                    shape: StadiumBorder(
-                      side: BorderSide(color: colors.outlineVariant),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: InkWell(
-                      onTap: () {
-                        unawaited(
-                          addExcludedTagsToRecommendWithUndo(
-                            context,
-                            tags: unsavedToPreferences,
-                            controller: _recommendController,
-                          ),
-                        );
-                      },
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(minHeight: 40),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 6,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.bookmark_add_outlined,
-                                size: 15,
-                                color: colors.onSurface,
+                      ];
+                    },
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 40),
+                      child: Padding(
+                        padding: const EdgeInsets.only(
+                          left: 12,
+                          right: 8,
+                          top: 6,
+                          bottom: 6,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              '模板与偏好',
+                              style: theme.textTheme.labelMedium?.copyWith(
+                                color: colors.primary,
+                                fontWeight: FontWeight.w500,
                               ),
-                              const SizedBox(width: 4),
-                              Text(
-                                '存到阅读偏好',
-                                style: theme.textTheme.labelMedium?.copyWith(
-                                  color: colors.onSurface,
-                                ),
-                              ),
-                            ],
-                          ),
+                            ),
+                            const SizedBox(width: 2),
+                            Icon(
+                              Icons.arrow_drop_down,
+                              size: 18,
+                              color: colors.primary,
+                            ),
+                          ],
                         ),
                       ),
                     ),
                   ),
-                ],
+                ),
               ],
             ),
           ),
-          Padding(
-            key: searchExclusionTemplateStripKey,
-            padding: const EdgeInsets.fromLTRB(12, 2, 8, 6),
-            child: Row(
-              children: [
-                Text(
-                  '排除模板',
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    color: colors.onSurfaceVariant,
+          if (templates.isNotEmpty)
+            Padding(
+              key: searchExclusionTemplateStripKey,
+              padding: const EdgeInsets.fromLTRB(12, 2, 8, 6),
+              child: Row(
+                children: [
+                  Text(
+                    '排除模板',
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: colors.onSurfaceVariant,
+                    ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: templates.isEmpty
-                      ? Text(
-                          '暂无模板',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: colors.onSurfaceVariant.withValues(
-                              alpha: 0.75,
-                            ),
-                          ),
-                        )
-                      : SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: Row(
-                            children: [
-                              for (final template in templates) ...[
-                                Padding(
-                                  padding: const EdgeInsets.only(right: 6),
-                                  child: Material(
-                                    key: ValueKey<String>(
-                                      'SEARCH_EXCLUSION_TEMPLATE_CHIP_${template.id}',
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          for (final template in templates) ...[
+                            Padding(
+                              padding: const EdgeInsets.only(right: 6),
+                              child: Material(
+                                key: ValueKey<String>(
+                                  'SEARCH_EXCLUSION_TEMPLATE_CHIP_${template.id}',
+                                ),
+                                color: colors.surface,
+                                shape: StadiumBorder(
+                                  side: BorderSide(
+                                    color: colors.outlineVariant,
+                                  ),
+                                ),
+                                clipBehavior: Clip.antiAlias,
+                                child: InkWell(
+                                  onTap: () =>
+                                      _applyExclusionTemplate(template),
+                                  child: ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      minHeight: 34,
                                     ),
-                                    color: colors.surface,
-                                    shape: StadiumBorder(
-                                      side: BorderSide(
-                                        color: colors.outlineVariant,
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 4,
                                       ),
-                                    ),
-                                    clipBehavior: Clip.antiAlias,
-                                    child: InkWell(
-                                      onTap: () =>
-                                          _applyExclusionTemplate(template),
-                                      child: ConstrainedBox(
-                                        constraints: const BoxConstraints(
-                                          minHeight: 34,
-                                        ),
-                                        child: Padding(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 10,
-                                            vertical: 4,
-                                          ),
-                                          child: Center(
-                                            child: Text(
-                                              '${template.name} (${template.tags.length})',
-                                              style: theme.textTheme.labelSmall
-                                                  ?.copyWith(
-                                                    color:
-                                                        colors.onSurfaceVariant,
-                                                  ),
-                                            ),
-                                          ),
+                                      child: Center(
+                                        child: Text(
+                                          '${template.name} (${template.tags.length})',
+                                          style: theme.textTheme.labelSmall
+                                              ?.copyWith(
+                                                color: colors.onSurfaceVariant,
+                                              ),
                                         ),
                                       ),
                                     ),
                                   ),
                                 ),
-                              ],
-                            ],
-                          ),
-                        ),
-                ),
-                const SizedBox(width: 4),
-                TextButton(
-                  key: searchExclusionManageTemplatesKey,
-                  style: TextButton.styleFrom(
-                    minimumSize: const Size(44, 36),
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    visualDensity: VisualDensity.compact,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
                   ),
-                  onPressed: () =>
-                      unawaited(showManageExclusionTemplatesSheet(context)),
-                  child: const Text('管理'),
-                ),
-              ],
+                  const SizedBox(width: 4),
+                  TextButton(
+                    key: searchExclusionManageTemplatesKey,
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(44, 36),
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: () =>
+                        unawaited(showManageExclusionTemplatesSheet(context)),
+                    child: const Text('管理'),
+                  ),
+                ],
+              ),
             ),
-          ),
         ],
       ),
     );

@@ -7,7 +7,6 @@ import 'package:wnacg/configs/config_reload.dart';
 import 'package:wnacg/configs/reader_controller_type.dart';
 import 'package:wnacg/configs/reader_direction.dart';
 import 'package:wnacg/configs/reader_tap_zone.dart';
-import 'package:wnacg/screens/components/reader_tap_zone_engine.dart';
 import 'package:wnacg/screens/components/reader_tap_zone_overlay.dart';
 
 void main() {

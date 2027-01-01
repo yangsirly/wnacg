@@ -109,6 +109,15 @@ Key wideDiscoveryTagSteeringChipKey(String tag) =>
 const Key wideDiscoveryResetPresetsButtonKey = Key(
   'RECOMMEND_WIDE_DISCOVERY_RESET_PRESETS',
 );
+const Key wideDiscoveryActiveSteeringBarKey = Key(
+  'RECOMMEND_WIDE_DISCOVERY_ACTIVE_STEERING_BAR',
+);
+const Key wideDiscoveryEmptyFilterSummaryKey = Key(
+  'RECOMMEND_WIDE_DISCOVERY_EMPTY_FILTER_SUMMARY',
+);
+const Key wideDiscoveryEmptyResetButtonKey = Key(
+  'RECOMMEND_WIDE_DISCOVERY_EMPTY_RESET',
+);
 const Key discoveryNegativeFeedbackSheetKey = Key(
   'RECOMMEND_DISCOVERY_NEGATIVE_FEEDBACK_SHEET',
 );
@@ -301,7 +310,6 @@ class RecommendDiscoveryScreen extends StatefulWidget {
   final void Function(BuildContext context, ComicSimple comic)?
   _onOpenComicForTest;
   final String Function()? _currentSiteOriginForTest;
-  final RecommendStats? _statsForTest;
   final DiscoveryStateStore? _stateStoreForTest;
   final DiscoveryModePreferenceStore? _modePreferenceStoreForTest;
   final ComicDetailTagLoader? _comicTagLoaderForTest;
@@ -326,7 +334,6 @@ class RecommendDiscoveryScreen extends StatefulWidget {
     @visibleForTesting
     void Function(BuildContext context, ComicSimple comic)? onOpenComicForTest,
     @visibleForTesting String Function()? currentSiteOriginForTest,
-    @visibleForTesting RecommendStats? statsForTest,
     @visibleForTesting DiscoveryStateStore? stateStoreForTest,
     @visibleForTesting DiscoveryModePreferenceStore? modePreferenceStoreForTest,
     @visibleForTesting ComicDetailTagLoader? comicTagLoaderForTest,
@@ -346,7 +353,6 @@ class RecommendDiscoveryScreen extends StatefulWidget {
   }) : _tagPageLoaderForTest = tagPageLoaderForTest,
        _onOpenComicForTest = onOpenComicForTest,
        _currentSiteOriginForTest = currentSiteOriginForTest,
-       _statsForTest = statsForTest,
        _stateStoreForTest = stateStoreForTest,
        _modePreferenceStoreForTest = modePreferenceStoreForTest,
        _comicTagLoaderForTest = comicTagLoaderForTest,
@@ -557,7 +563,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
   @override
   void initState() {
     super.initState();
-    _stats = widget._statsForTest ?? RecommendStats();
+    _stats = RecommendStats();
     _stateStore = widget._stateStoreForTest ?? DiscoveryStateStore();
     _modePreferenceStore =
         widget._modePreferenceStoreForTest ?? discoveryModePreferenceStore;
@@ -1774,9 +1780,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     DiscoveryStateStore.changes.removeListener(_onDiscoveryStateChanged);
     host_config.hostEvent.removeListener(_onHostChanged);
     login_config.loginEvent.removeListener(_onLoginChanged);
-    if (widget._statsForTest == null) {
-      _stats.dispose();
-    }
+    _stats.dispose();
     super.dispose();
   }
 
@@ -4760,7 +4764,7 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
       key: wideDiscoveryControlCardKey,
       margin: const EdgeInsets.only(bottom: 10),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -4772,19 +4776,40 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
                     fontWeight: FontWeight.w600,
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
                 Expanded(
-                  child: Text(
-                    '正向标签池共 ${tags.length} 个',
-                    key: wideDiscoveryPoolCountKey,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall?.copyWith(color: muted),
+                  child: Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          '正向标签池共 ${tags.length} 个',
+                          key: wideDiscoveryPoolCountKey,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: muted,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        key: wideDiscoveryInfoButtonKey,
+                        tooltip: '综合发现说明',
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(
+                          minWidth: 32,
+                          minHeight: 32,
+                        ),
+                        icon: Icon(Icons.info_outline, size: 17, color: muted),
+                        onPressed: () =>
+                            _showWideDiscoveryInfoSheet(context, siteLabel),
+                      ),
+                    ],
                   ),
                 ),
-                if (tags.isNotEmpty)
+                if (!_wideSessionConfig.isDefault)
                   TextButton(
-                    key: wideDiscoveryPoolToggleKey,
+                    key: wideDiscoveryResetPresetsButtonKey,
                     style: TextButton.styleFrom(
                       visualDensity: VisualDensity.compact,
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -4792,162 +4817,123 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
                       minimumSize: const Size(0, 28),
                     ),
                     onPressed: () {
-                      setState(() {
-                        _wideTagsExpanded = !_wideTagsExpanded;
-                      });
+                      _applyWideSessionConfig(
+                        WideDiscoverySessionConfig.defaults,
+                      );
                     },
-                    child: Text(_wideTagsExpanded ? '收起标签池' : '查看标签'),
+                    child: const Text('重置筛选'),
                   ),
-                IconButton(
-                  key: wideDiscoveryInfoButtonKey,
-                  tooltip: '综合发现说明',
-                  visualDensity: VisualDensity.compact,
-                  constraints: const BoxConstraints(
-                    minWidth: 36,
-                    minHeight: 36,
-                  ),
-                  icon: Icon(Icons.info_outline, size: 18, color: muted),
-                  onPressed: () =>
-                      _showWideDiscoveryInfoSheet(context, siteLabel),
-                ),
               ],
             ),
             const SizedBox(height: 6),
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  for (final preset in WideDiscoveryEraPreset.values) ...[
-                    ChoiceChip(
-                      key: wideDiscoveryEraPresetKey(preset),
-                      label: Text(switch (preset) {
-                        WideDiscoveryEraPreset.balanced => '均衡',
-                        WideDiscoveryEraPreset.moreClassics => '多经典',
-                        WideDiscoveryEraPreset.recentFirst => '近期优先',
-                      }, style: theme.textTheme.labelSmall),
-                      selected: _wideSessionConfig.eraPreset == preset,
-                      showCheckmark: false,
-                      visualDensity: VisualDensity.compact,
-                      labelPadding: const EdgeInsets.symmetric(horizontal: 4),
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      onSelected: (_) {
-                        _applyWideSessionConfig(
-                          _wideSessionConfig.copyWith(eraPreset: preset),
-                        );
-                      },
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  for (final pagePreset
-                      in WideDiscoveryMinPagePreset.values) ...[
-                    ChoiceChip(
-                      key: wideDiscoveryMinPagePresetKey(pagePreset),
-                      label: Text(switch (pagePreset) {
-                        WideDiscoveryMinPagePreset.any => '不限页数',
-                        WideDiscoveryMinPagePreset.pages4Plus => '4P+',
-                        WideDiscoveryMinPagePreset.pages20Plus => '20P+',
-                        WideDiscoveryMinPagePreset.pages50Plus => '50P+',
-                      }, style: theme.textTheme.labelSmall),
-                      selected: _wideSessionConfig.minPagePreset == pagePreset,
-                      showCheckmark: false,
-                      visualDensity: VisualDensity.compact,
-                      labelPadding: const EdgeInsets.symmetric(horizontal: 4),
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      onSelected: (_) {
-                        _applyWideSessionConfig(
-                          _wideSessionConfig.copyWith(
-                            minPagePreset: pagePreset,
-                          ),
-                        );
-                      },
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  if (!_wideSessionConfig.isDefault)
-                    TextButton(
-                      key: wideDiscoveryResetPresetsButtonKey,
-                      style: TextButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        minimumSize: const Size(0, 28),
-                      ),
-                      onPressed: () {
-                        _applyWideSessionConfig(
-                          WideDiscoverySessionConfig.defaults,
-                        );
-                      },
-                      child: const Text('重置筛选'),
-                    ),
-                ],
-              ),
-            ),
-            if (tags.isNotEmpty && _wideTagsExpanded) ...[
-              const SizedBox(height: 6),
-              Text(
-                '点击标签临时加权（+）或屏蔽（×），仅本次会话生效',
-                style: theme.textTheme.labelSmall?.copyWith(color: muted),
-              ),
-              const SizedBox(height: 4),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 112),
-                child: SingleChildScrollView(
-                  child: Wrap(
-                    key: wideDiscoveryPoolListKey,
-                    spacing: 6,
-                    runSpacing: 4,
-                    children: [
-                      for (final tag in tags)
-                        Builder(
-                          builder: (context) {
-                            final tagKey = _tagKey(tag);
-                            final boosted = _wideSessionConfig.boostedTagKeys
-                                .contains(tagKey);
-                            final mutedTag = _wideSessionConfig.mutedTagKeys
-                                .contains(tagKey);
-                            final label = boosted
-                                ? '+ $tag'
-                                : (mutedTag ? '× $tag' : tag);
-                            return ActionChip(
-                              key: wideDiscoveryTagSteeringChipKey(tag),
-                              label: Text(
-                                label,
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: boosted
-                                      ? cs.onPrimaryContainer
-                                      : (mutedTag ? cs.error : cs.onSurface),
-                                  decoration: mutedTag
-                                      ? TextDecoration.lineThrough
-                                      : null,
-                                  fontWeight: boosted ? FontWeight.w600 : null,
-                                ),
-                              ),
-                              backgroundColor: boosted
-                                  ? cs.primaryContainer
-                                  : (mutedTag
-                                        ? cs.errorContainer.withValues(
-                                            alpha: 0.45,
-                                          )
-                                        : null),
-                              visualDensity: VisualDensity.compact,
-                              materialTapTargetSize:
-                                  MaterialTapTargetSize.shrinkWrap,
-                              onPressed: () {
-                                _applyWideSessionConfig(
-                                  _wideSessionConfig.cycleTagSteering(tagKey),
-                                );
-                              },
-                            );
-                          },
-                        ),
-                    ],
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                SizedBox(
+                  width: 30,
+                  child: Text(
+                    '年代',
+                    style: theme.textTheme.labelSmall?.copyWith(color: muted),
                   ),
                 ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        for (final preset in WideDiscoveryEraPreset.values) ...[
+                          ChoiceChip(
+                            key: wideDiscoveryEraPresetKey(preset),
+                            label: Text(
+                              _wideEraPresetLabel(preset),
+                              style: theme.textTheme.labelSmall,
+                            ),
+                            selected: _wideSessionConfig.eraPreset == preset,
+                            showCheckmark: false,
+                            visualDensity: VisualDensity.compact,
+                            labelPadding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 4),
+                            materialTapTargetSize:
+                                MaterialTapTargetSize.shrinkWrap,
+                            onSelected: (_) {
+                              _applyWideSessionConfig(
+                                _wideSessionConfig.copyWith(eraPreset: preset),
+                              );
+                            },
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                SizedBox(
+                  width: 30,
+                  child: Text(
+                    '页数',
+                    style: theme.textTheme.labelSmall?.copyWith(color: muted),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        for (final pagePreset
+                            in WideDiscoveryMinPagePreset.values) ...[
+                          ChoiceChip(
+                            key: wideDiscoveryMinPagePresetKey(pagePreset),
+                            label: Text(
+                              _wideMinPagePresetLabel(pagePreset),
+                              style: theme.textTheme.labelSmall,
+                            ),
+                            selected:
+                                _wideSessionConfig.minPagePreset == pagePreset,
+                            showCheckmark: false,
+                            visualDensity: VisualDensity.compact,
+                            labelPadding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 4),
+                            materialTapTargetSize:
+                                MaterialTapTargetSize.shrinkWrap,
+                            onSelected: (_) {
+                              _applyWideSessionConfig(
+                                _wideSessionConfig.copyWith(
+                                  minPagePreset: pagePreset,
+                                ),
+                              );
+                            },
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            if (tags.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Divider(
+                height: 1,
+                thickness: 1,
+                color: cs.outlineVariant.withValues(alpha: 0.45),
               ),
+              const SizedBox(height: 6),
+              _buildWideTagSteeringSection(context, tags, muted, cs),
             ],
-            const SizedBox(height: 10),
+            const SizedBox(height: 8),
             if (_wideScanning)
               Row(children: [if (secondaryAction != null) secondaryAction])
             else if (showInitial)
@@ -5261,22 +5247,351 @@ class _RecommendDiscoveryScreenState extends State<RecommendDiscoveryScreen> {
     );
   }
 
+  String _wideEraPresetLabel(WideDiscoveryEraPreset preset) {
+    return switch (preset) {
+      WideDiscoveryEraPreset.balanced => '均衡',
+      WideDiscoveryEraPreset.moreClassics => '多经典',
+      WideDiscoveryEraPreset.recentFirst => '近期优先',
+    };
+  }
+
+  String _wideMinPagePresetLabel(WideDiscoveryMinPagePreset preset) {
+    return switch (preset) {
+      WideDiscoveryMinPagePreset.any => '不限页数',
+      WideDiscoveryMinPagePreset.pages4Plus => '4P+',
+      WideDiscoveryMinPagePreset.pages20Plus => '20P+',
+      WideDiscoveryMinPagePreset.pages50Plus => '50P+',
+    };
+  }
+
+  void _clearWideTagSteering(String canonicalTagKey) {
+    if (canonicalTagKey.isEmpty) {
+      return;
+    }
+    final nextBoosted = Set<String>.of(_wideSessionConfig.boostedTagKeys)
+      ..remove(canonicalTagKey);
+    final nextMuted = Set<String>.of(_wideSessionConfig.mutedTagKeys)
+      ..remove(canonicalTagKey);
+    _applyWideSessionConfig(
+      _wideSessionConfig.copyWith(
+        boostedTagKeys: nextBoosted,
+        mutedTagKeys: nextMuted,
+      ),
+    );
+  }
+
+  String _buildWideActiveFilterSummary() {
+    final parts = <String>[];
+    if (_wideSessionConfig.eraPreset != WideDiscoveryEraPreset.balanced) {
+      parts.add(_wideEraPresetLabel(_wideSessionConfig.eraPreset));
+    }
+    if (_wideSessionConfig.minPagePreset !=
+        WideDiscoveryMinPagePreset.pages4Plus) {
+      parts.add(_wideMinPagePresetLabel(_wideSessionConfig.minPagePreset));
+    }
+    final boostedCount = _wideSessionConfig.boostedTagKeys.length;
+    final mutedCount = _wideSessionConfig.mutedTagKeys.length;
+    if (boostedCount > 0 && mutedCount > 0) {
+      parts.add('+$boostedCount / ×$mutedCount');
+    } else if (boostedCount > 0) {
+      parts.add('+$boostedCount');
+    } else if (mutedCount > 0) {
+      parts.add('×$mutedCount');
+    }
+    return '当前筛选：${parts.join(' · ')}';
+  }
+
+  Widget _buildWideTagSteeringSection(
+    BuildContext context,
+    List<String> tags,
+    Color muted,
+    ColorScheme cs,
+  ) {
+    final theme = Theme.of(context);
+    final boostedKeys = _wideSessionConfig.boostedTagKeys;
+    final mutedKeys = _wideSessionConfig.mutedTagKeys;
+    final activeSteeringCount = boostedKeys.length + mutedKeys.length;
+    final toggleLabel = _wideTagsExpanded
+        ? (activeSteeringCount > 0 ? '收起标签池 ($activeSteeringCount)' : '收起标签池')
+        : (activeSteeringCount > 0 ? '查看标签 ($activeSteeringCount)' : '查看标签');
+
+    final poolToggleButton = TextButton(
+      key: wideDiscoveryPoolToggleKey,
+      style: TextButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        minimumSize: const Size(0, 28),
+      ),
+      onPressed: () {
+        setState(() {
+          _wideTagsExpanded = !_wideTagsExpanded;
+        });
+      },
+      child: Text(toggleLabel),
+    );
+
+    if (!_wideTagsExpanded) {
+      if (activeSteeringCount == 0) {
+        return Row(
+          children: [
+            Expanded(
+              child: Text(
+                '标签临时加权/屏蔽',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.labelSmall?.copyWith(color: muted),
+              ),
+            ),
+            poolToggleButton,
+          ],
+        );
+      }
+
+      final activeBoosted = <(String tag, String key)>[];
+      final activeMuted = <(String tag, String key)>[];
+      final seenKeys = <String>{};
+      for (final tag in tags) {
+        final tagKey = _tagKey(tag);
+        if (boostedKeys.contains(tagKey)) {
+          activeBoosted.add((tag, tagKey));
+          seenKeys.add(tagKey);
+        } else if (mutedKeys.contains(tagKey)) {
+          activeMuted.add((tag, tagKey));
+          seenKeys.add(tagKey);
+        }
+      }
+      for (final key in boostedKeys) {
+        if (!seenKeys.contains(key)) {
+          activeBoosted.add((key, key));
+        }
+      }
+      for (final key in mutedKeys) {
+        if (!seenKeys.contains(key)) {
+          activeMuted.add((key, key));
+        }
+      }
+
+      return Row(
+        key: wideDiscoveryActiveSteeringBarKey,
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Expanded(
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  '已生效标签',
+                  style: theme.textTheme.labelSmall?.copyWith(color: muted),
+                ),
+                for (final (tag, tagKey) in activeBoosted)
+                  ActionChip(
+                    key: wideDiscoveryTagSteeringChipKey(tag),
+                    label: Text(
+                      '+ $tag ×',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: cs.onPrimaryContainer,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    backgroundColor: cs.primaryContainer,
+                    side: BorderSide.none,
+                    visualDensity: VisualDensity.compact,
+                    labelPadding: const EdgeInsets.symmetric(horizontal: 4),
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    onPressed: () => _clearWideTagSteering(tagKey),
+                  ),
+                for (final (tag, tagKey) in activeMuted)
+                  ActionChip(
+                    key: wideDiscoveryTagSteeringChipKey(tag),
+                    label: Text(
+                      '× $tag',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: cs.error,
+                        decoration: TextDecoration.lineThrough,
+                      ),
+                    ),
+                    backgroundColor: cs.errorContainer.withValues(alpha: 0.45),
+                    side: BorderSide.none,
+                    visualDensity: VisualDensity.compact,
+                    labelPadding: const EdgeInsets.symmetric(horizontal: 4),
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    onPressed: () => _clearWideTagSteering(tagKey),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 4),
+          poolToggleButton,
+        ],
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '点击标签临时加权（+）或屏蔽（×），仅本次会话生效',
+                style: theme.textTheme.labelSmall?.copyWith(color: muted),
+              ),
+            ),
+            const SizedBox(width: 4),
+            poolToggleButton,
+          ],
+        ),
+        const SizedBox(height: 4),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 96),
+          child: SingleChildScrollView(
+            child: Wrap(
+              key: wideDiscoveryPoolListKey,
+              spacing: 6,
+              runSpacing: 4,
+              children: [
+                for (final tag in tags)
+                  Builder(
+                    builder: (context) {
+                      final tagKey = _tagKey(tag);
+                      final boosted = boostedKeys.contains(tagKey);
+                      final mutedTag = mutedKeys.contains(tagKey);
+                      final label = boosted
+                          ? '+ $tag'
+                          : (mutedTag ? '× $tag' : tag);
+                      return ActionChip(
+                        key: wideDiscoveryTagSteeringChipKey(tag),
+                        label: Text(
+                          label,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: boosted
+                                ? cs.onPrimaryContainer
+                                : (mutedTag ? cs.error : cs.onSurface),
+                            decoration: mutedTag
+                                ? TextDecoration.lineThrough
+                                : null,
+                            fontWeight: boosted ? FontWeight.w600 : null,
+                          ),
+                        ),
+                        backgroundColor: boosted
+                            ? cs.primaryContainer
+                            : (mutedTag
+                                  ? cs.errorContainer.withValues(alpha: 0.45)
+                                  : null),
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        onPressed: () {
+                          _applyWideSessionConfig(
+                            _wideSessionConfig.cycleTagSteering(tagKey),
+                          );
+                        },
+                      );
+                    },
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildWideEmptyResultCard(
     BuildContext context,
     WideDiscoverySession session,
   ) {
     final theme = Theme.of(context);
-    final muted = theme.colorScheme.onSurface.withValues(alpha: 0.72);
+    final cs = theme.colorScheme;
+    final muted = cs.onSurface.withValues(alpha: 0.72);
+    final hasNonDefaultFilters = !_wideSessionConfig.isDefault;
+    final canQuery =
+        session.tags.isNotEmpty && !_wideLoading && !_wideEnriching;
+
+    if (!hasNonDefaultFilters) {
+      return Card(
+        key: wideDiscoveryEmptyResultKey,
+        margin: const EdgeInsets.only(bottom: 10),
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Text(
+            session.hasMore
+                ? '本批暂未发现符合条件的未看作品，可调整筛选条件或点击「下一批」继续查找。'
+                : '暂未发现符合条件的未看作品（涵盖近期与往期）。',
+            style: theme.textTheme.bodySmall?.copyWith(color: muted),
+          ),
+        ),
+      );
+    }
+
     return Card(
       key: wideDiscoveryEmptyResultKey,
       margin: const EdgeInsets.only(bottom: 10),
       child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Text(
-          session.hasMore
-              ? '本批暂未发现符合条件的未看作品，可调整筛选条件或点击「下一批」继续查找。'
-              : '暂未发现符合条件的未看作品（涵盖近期与往期）。',
-          style: theme.textTheme.bodySmall?.copyWith(color: muted),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 18),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                color: cs.surfaceContainerHighest.withValues(alpha: 0.6),
+                shape: BoxShape.circle,
+              ),
+              child: Icon(
+                Icons.filter_alt_off_outlined,
+                size: 22,
+                color: muted,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              _buildWideActiveFilterSummary(),
+              key: wideDiscoveryEmptyFilterSummaryKey,
+              textAlign: TextAlign.center,
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              session.hasMore
+                  ? '本批暂未发现符合条件的未看作品，可重置筛选或继续查找下一批。'
+                  : '暂未发现符合条件的未看作品（涵盖近期与往期）。',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodySmall?.copyWith(color: muted),
+            ),
+            const SizedBox(height: 14),
+            Wrap(
+              spacing: 10,
+              runSpacing: 8,
+              alignment: WrapAlignment.center,
+              children: [
+                FilledButton.tonal(
+                  key: wideDiscoveryEmptyResetButtonKey,
+                  onPressed: () {
+                    _applyWideSessionConfig(
+                      WideDiscoverySessionConfig.defaults,
+                    );
+                  },
+                  child: const Text('重置筛选'),
+                ),
+                if (session.hasMore)
+                  OutlinedButton(
+                    onPressed: canQuery
+                        ? () => unawaited(_loadWide(retryOnly: false))
+                        : null,
+                    child: Text(_wideLoading ? '查询中…' : '下一批'),
+                  ),
+              ],
+            ),
+          ],
         ),
       ),
     );

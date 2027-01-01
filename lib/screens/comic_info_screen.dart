@@ -33,6 +33,8 @@ import 'package:wnacg/lab/recommend/recommend_detail_feedback.dart';
 import 'package:wnacg/lab/recommend/recommend_stats.dart';
 import 'package:wnacg/lab/recommend/recommend_models.dart'
     show normalizeRecommendTagList;
+import 'package:wnacg/lab/share/reading_list_picker_sheet.dart';
+import 'package:wnacg/lab/share/reading_list_store.dart';
 import 'package:wnacg/lab/shelf/later_button.dart';
 import 'package:wnacg/lab/shelf/later_controller.dart';
 import 'package:wnacg/lab/shelf/shelf_models.dart';
@@ -152,6 +154,7 @@ const Key comicInfoChapterSheetBulkProgressLabelKey = Key(
 const Key comicInfoFloatingActionsKey = Key('COMIC_INFO_FLOATING_ACTIONS');
 const Key comicInfoQuickActionsKey = Key('COMIC_INFO_QUICK_ACTIONS');
 const Key comicInfoLaterButtonKey = Key('COMIC_INFO_LATER_BUTTON');
+const Key comicInfoReadingListButtonKey = Key('COMIC_INFO_READING_LIST_BUTTON');
 const Key comicInfoNoteButtonKey = Key('COMIC_INFO_NOTE_BUTTON');
 const Key comicInfoNoteCardKey = Key('COMIC_INFO_NOTE_CARD');
 const Key comicInfoNoteEditButtonKey = Key('COMIC_INFO_NOTE_EDIT_BUTTON');
@@ -198,6 +201,7 @@ class ComicInfoScreen extends StatefulWidget {
   final RecommendStatsAttribution? recommendationAttribution;
   final Future<bool> Function(BuildContext context)? _openLoginForTest;
   final ShelfLaterController? _laterControllerForTest;
+  final ReadingListStore? _readingListStoreForTest;
   final Future<void> Function(List<ComicSimple> targets)?
   _pushToDownloadsForTest;
   final Future<void> Function(int id, int initRank)?
@@ -220,6 +224,7 @@ class ComicInfoScreen extends StatefulWidget {
     @visibleForTesting
     Future<bool> Function(BuildContext context)? openLoginForTest,
     @visibleForTesting ShelfLaterController? laterControllerForTest,
+    @visibleForTesting ReadingListStore? readingListStoreForTest,
     @visibleForTesting
     Future<void> Function(List<ComicSimple> targets)? pushToDownloadsForTest,
     @visibleForTesting
@@ -239,6 +244,7 @@ class ComicInfoScreen extends StatefulWidget {
     openInWebViewForTest,
   }) : _openLoginForTest = openLoginForTest,
        _laterControllerForTest = laterControllerForTest,
+       _readingListStoreForTest = readingListStoreForTest,
        _pushToDownloadsForTest = pushToDownloadsForTest,
        _saveChapterProgressForTest = saveChapterProgressForTest,
        _saveChapterProgressBatchForTest = saveChapterProgressBatchForTest,
@@ -2186,6 +2192,7 @@ class _ComicInfoScreenState extends State<ComicInfoScreen>
                       comic: widget.comicSimple,
                       tags: tags,
                       laterController: widget._laterControllerForTest,
+                      readingListStore: widget._readingListStoreForTest,
                     ),
                   ),
                   SliverToBoxAdapter(
@@ -5461,11 +5468,13 @@ class _ComicInfoSecondaryActions extends StatefulWidget {
   final ComicSimple comic;
   final List<String> tags;
   final ShelfLaterController? laterController;
+  final ReadingListStore? readingListStore;
 
   const _ComicInfoSecondaryActions({
     required this.comic,
     this.tags = const <String>[],
     this.laterController,
+    this.readingListStore,
   });
 
   @override
@@ -5478,8 +5487,60 @@ class _ComicInfoSecondaryActionsState
   bool _listeningRecommend = false;
   bool _optInRequested = false;
   bool _showRecommendFeedback = false;
+  ReadingListStore? _listenedReadingListStore;
+  int _readingListCount = 0;
+  int _readingListLoadSeq = 0;
+
+  ReadingListStore get _readingListStore =>
+      widget.readingListStore ?? ReadingListStore.instance;
 
   bool get _hasEligibleFeedback => widget.comic.id > 0;
+
+  void _attachReadingListStore({required bool forceReload}) {
+    final nextStore = _readingListStore;
+    final storeChanged = !identical(_listenedReadingListStore, nextStore);
+    if (storeChanged) {
+      _listenedReadingListStore?.revisionListenable.removeListener(
+        _onReadingListChanged,
+      );
+      _listenedReadingListStore = nextStore;
+      nextStore.revisionListenable.addListener(_onReadingListChanged);
+    }
+    if (storeChanged || forceReload) {
+      unawaited(_refreshReadingListMembership());
+    }
+  }
+
+  void _onReadingListChanged() {
+    unawaited(_refreshReadingListMembership());
+  }
+
+  Future<void> _refreshReadingListMembership() async {
+    final seq = ++_readingListLoadSeq;
+    final comicId = widget.comic.id;
+    if (comicId <= 0) {
+      if (mounted && _readingListCount != 0) {
+        setState(() {
+          _readingListCount = 0;
+        });
+      }
+      return;
+    }
+    try {
+      final lists = await _readingListStore.load();
+      if (!mounted || seq != _readingListLoadSeq) {
+        return;
+      }
+      final count = countReadingListMembership(lists, comicId);
+      if (count != _readingListCount) {
+        setState(() {
+          _readingListCount = count;
+        });
+      }
+    } catch (_) {
+      // Keep the detail page resilient if local reading list storage is corrupt.
+    }
+  }
 
   void _syncRecommendState() {
     final eligible = _hasEligibleFeedback;
@@ -5512,16 +5573,22 @@ class _ComicInfoSecondaryActionsState
   void initState() {
     super.initState();
     _syncRecommendState();
+    _attachReadingListStore(forceReload: true);
   }
 
   @override
   void didUpdateWidget(covariant _ComicInfoSecondaryActions oldWidget) {
     super.didUpdateWidget(oldWidget);
     _syncRecommendState();
+    _attachReadingListStore(forceReload: oldWidget.comic.id != widget.comic.id);
   }
 
   @override
   void dispose() {
+    _listenedReadingListStore?.revisionListenable.removeListener(
+      _onReadingListChanged,
+    );
+    _listenedReadingListStore = null;
     if (_listeningRecommend) {
       labTagRecommendController.removeListener(_onRecommendChanged);
       _listeningRecommend = false;
@@ -5706,6 +5773,63 @@ class _ComicInfoSecondaryActionsState
                 ],
               ),
             ),
+          ),
+          Builder(
+            builder: (BuildContext context) {
+              final inReadingLists = _readingListCount > 0;
+              final readingListStyle = inReadingLists
+                  ? TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      minimumSize: const Size(48, 48),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      foregroundColor: colorScheme.primary,
+                      backgroundColor: colorScheme.primaryContainer.withValues(
+                        alpha: 0.45,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(18),
+                      ),
+                      textStyle: theme.textTheme.bodySmall?.copyWith(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    )
+                  : commentsStyle;
+              return Tooltip(
+                message: inReadingLists
+                    ? '已加入 $_readingListCount 个本地阅读清单'
+                    : '加入本地阅读清单',
+                child: TextButton.icon(
+                  key: comicInfoReadingListButtonKey,
+                  style: readingListStyle,
+                  onPressed: comic.id > 0
+                      ? () => unawaited(
+                          showReadingListPickerSheet(
+                            context,
+                            comic: comic,
+                            tags: widget.tags,
+                            store: _readingListStore,
+                          ),
+                        )
+                      : null,
+                  icon: Icon(
+                    inReadingLists
+                        ? Icons.playlist_add_check
+                        : Icons.playlist_add,
+                    size: 18,
+                  ),
+                  label: Text(
+                    inReadingLists ? '已在 $_readingListCount 个清单' : '加入清单',
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              );
+            },
           ),
           if (normalizeRecommendTagList(widget.tags).isNotEmpty)
             TextButton.icon(

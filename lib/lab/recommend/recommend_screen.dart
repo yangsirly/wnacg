@@ -186,7 +186,6 @@ const Key recommendJmImportConfirmKey = Key('RECOMMEND_JM_IMPORT_CONFIRM');
 class RecommendScreen extends StatefulWidget {
   final TagRecommendController? controller;
   final TagRecommendController? _controllerForTest;
-  final RecommendTagImportParser? _importParserForTest;
   final JmPreferenceImporter? _jmImporterForTest;
   final void Function(BuildContext context, ShelfItem item)? _onOpenItemForTest;
 
@@ -194,12 +193,10 @@ class RecommendScreen extends StatefulWidget {
     super.key,
     this.controller,
     @visibleForTesting TagRecommendController? controllerForTest,
-    @visibleForTesting RecommendTagImportParser? importParserForTest,
     @visibleForTesting JmPreferenceImporter? jmImporterForTest,
     @visibleForTesting
     void Function(BuildContext context, ShelfItem item)? onOpenItemForTest,
   }) : _controllerForTest = controllerForTest,
-       _importParserForTest = importParserForTest,
        _jmImporterForTest = jmImporterForTest,
        _onOpenItemForTest = onOpenItemForTest;
 
@@ -800,13 +797,12 @@ class _RecommendScreenState extends State<RecommendScreen>
     }
     final styleEpoch = _controller.styleEpoch;
     final styleName = _controller.activeStyleName;
-    final parser = widget._importParserForTest ?? parseRecommendTagImport;
     final currentImported = _controller.storedState.importedTags;
     final canonicalizer = _currentTagKey();
     final confirmed = await showDialog<RecommendTagImportPreview>(
       context: context,
       builder: (dialogContext) => _TagPasteImportDialog(
-        parser: parser,
+        parser: parseRecommendTagImport,
         currentImported: currentImported,
         canonicalizer: canonicalizer,
         styleName: styleName,

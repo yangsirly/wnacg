@@ -537,19 +537,253 @@ void main() {
           await tester.pumpAndSettle();
           expect(find.text('× 纯爱'), findsOneWidget);
           expect(loaderCalls, callsBeforePresets);
-          // Empty result card uses mixed-era wording (no "新作").
+          // Empty result card uses mixed-era wording (no "新作") and includes inline reset.
           expect(find.byKey(wideDiscoveryEmptyResultKey), findsOneWidget);
-          final emptyText = tester
-              .widget<Text>(
+          final emptyTexts = tester
+              .widgetList<Text>(
                 find.descendant(
                   of: find.byKey(wideDiscoveryEmptyResultKey),
                   matching: find.byType(Text),
                 ),
               )
-              .data;
-          expect(emptyText, isNotNull);
-          expect(emptyText!, isNot(contains('新作')));
+              .map((w) => w.data ?? '')
+              .join(' ');
+          expect(emptyTexts, isNotEmpty);
+          expect(emptyTexts, isNot(contains('新作')));
+          expect(
+            find.byKey(wideDiscoveryEmptyFilterSummaryKey),
+            findsOneWidget,
+          );
+          expect(find.byKey(wideDiscoveryEmptyResetButtonKey), findsOneWidget);
           expect(controller.snapshot.stored.importedTags.excludedTags, isEmpty);
+        },
+      );
+
+      testWidgets(
+        'wide control card groups era and page rows on 390px, pins reset in header, shows collapsed steering strip with badge, and resets from empty card',
+        (tester) async {
+          await tester.binding.setSurfaceSize(const Size(390, 844));
+          addTearDown(() => tester.binding.setSurfaceSize(null));
+
+          host_config.host = 'https://grouped-filter-390.example';
+          final kv = _MemKv();
+          final stateStore = DiscoveryStateStore(
+            kv: kv,
+            scopeProvider: () => null,
+          );
+          final modeStore = DiscoveryModePreferenceStore(
+            kv: kv,
+            scopeProvider: () => null,
+          );
+          await modeStore.save(true);
+          final readingListStore = ReadingListStore(
+            read: kv.read,
+            write: kv.write,
+          );
+          final controller = TagRecommendController(
+            store: RecommendStore(kv: kv),
+            localDataSource: _FakeLocalSource(<RecommendLocalWork>[
+              _makeLocalWork(
+                id: 1,
+                title: 'Seed 1',
+                tags: const <String>['纯爱', '短篇'],
+              ),
+              _makeLocalWork(
+                id: 2,
+                title: 'Seed 2',
+                tags: const <String>['纯爱', '校园'],
+              ),
+            ]),
+            folderSource: _FakeFolderSource(),
+            discoveryStateStore: stateStore,
+          );
+          await controller.setEnabled(true);
+
+          final sessionController = RecommendDiscoverySessionController();
+          var loaderCalls = 0;
+
+          await tester.pumpWidget(
+            MaterialApp(
+              home: RecommendDiscoveryScreen(
+                controller: controller,
+                stateStoreForTest: stateStore,
+                modePreferenceStoreForTest: modeStore,
+                readingListStoreForTest: readingListStore,
+                tagPageLoaderForTest: (tag, page) async {
+                  loaderCalls += 1;
+                  if (page == 1 && tag == '纯爱') {
+                    return FetchComicResult(
+                      comics: <ComicSimple>[
+                        _comic(
+                          901,
+                          title: 'Short Pure 901',
+                          pageCount: 24,
+                          listedDate: '2026-11-10',
+                        ),
+                      ],
+                      currentPage: 1,
+                      maxPage: 2,
+                    );
+                  }
+                  if (page == 1 && tag == '短篇') {
+                    return FetchComicResult(
+                      comics: <ComicSimple>[
+                        _comic(
+                          901,
+                          title: 'Short Pure 901',
+                          pageCount: 24,
+                          listedDate: '2026-11-10',
+                        ),
+                      ],
+                      currentPage: 1,
+                      maxPage: 2,
+                    );
+                  }
+                  return FetchComicResult(
+                    comics: const <ComicSimple>[],
+                    currentPage: page,
+                    maxPage: 1,
+                  );
+                },
+                currentSiteOriginForTest: () =>
+                    'https://grouped-filter-390.example',
+                sessionControllerForTest: sessionController,
+                watchedArtistsForTest: () => const <WatchedArtist>[],
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          // Run initial search so picks exist and can be filtered locally.
+          await tester.tap(find.byKey(wideDiscoverySearchButtonKey));
+          await tester.pumpAndSettle();
+          final callsAfterSearch = loaderCalls;
+          expect(find.byKey(discoveryItemKey(901)), findsOneWidget);
+
+          // Era and page preset groups appear as distinct labeled rows on 390px.
+          expect(find.text('年代'), findsOneWidget);
+          expect(find.text('页数'), findsOneWidget);
+          final eraRect = tester.getRect(
+            find.byKey(
+              wideDiscoveryEraPresetKey(WideDiscoveryEraPreset.balanced),
+            ),
+          );
+          final pageRect = tester.getRect(
+            find.byKey(
+              wideDiscoveryMinPagePresetKey(
+                WideDiscoveryMinPagePreset.pages4Plus,
+              ),
+            ),
+          );
+          expect(pageRect.top, greaterThan(eraRect.top));
+
+          // Default state: reset button hidden, no active steering bar.
+          expect(find.byKey(wideDiscoveryResetPresetsButtonKey), findsNothing);
+          expect(find.byKey(wideDiscoveryActiveSteeringBarKey), findsNothing);
+          expect(
+            tester
+                .widget<Text>(
+                  find.descendant(
+                    of: find.byKey(wideDiscoveryPoolToggleKey),
+                    matching: find.byType(Text),
+                  ),
+                )
+                .data,
+            '查看标签',
+          );
+
+          // Select recentFirst + 50P+: reset button is pinned in header inside 390px without scrolling.
+          await tester.tap(
+            find.byKey(
+              wideDiscoveryEraPresetKey(WideDiscoveryEraPreset.recentFirst),
+            ),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(
+            find.byKey(
+              wideDiscoveryMinPagePresetKey(
+                WideDiscoveryMinPagePreset.pages50Plus,
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(loaderCalls, callsAfterSearch);
+
+          final resetFinder = find.byKey(wideDiscoveryResetPresetsButtonKey);
+          expect(resetFinder, findsOneWidget);
+          final resetRect = tester.getRect(resetFinder);
+          expect(resetRect.right, lessThanOrEqualTo(390));
+          expect(resetRect.top, lessThan(eraRect.top));
+
+          // Expand tag pool, boost '纯爱' and mute '短篇', then collapse pool.
+          await tester.tap(find.byKey(wideDiscoveryPoolToggleKey));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(wideDiscoveryTagSteeringChipKey('纯爱')));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(wideDiscoveryTagSteeringChipKey('短篇')));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(wideDiscoveryTagSteeringChipKey('短篇')));
+          await tester.pumpAndSettle();
+
+          // Collapse tag pool -> compact active-steering strip stays visible with badge count.
+          await tester.tap(find.byKey(wideDiscoveryPoolToggleKey));
+          await tester.pumpAndSettle();
+          expect(find.byKey(wideDiscoveryPoolListKey), findsNothing);
+          expect(find.byKey(wideDiscoveryActiveSteeringBarKey), findsOneWidget);
+          expect(find.text('+ 纯爱 ×'), findsOneWidget);
+          expect(find.text('× 短篇'), findsOneWidget);
+          expect(
+            tester
+                .widget<Text>(
+                  find.descendant(
+                    of: find.byKey(wideDiscoveryPoolToggleKey),
+                    matching: find.byType(Text),
+                  ),
+                )
+                .data,
+            '查看标签 (2)',
+          );
+
+          // Empty result card shows active filter summary and inline reset button.
+          expect(find.byKey(wideDiscoveryEmptyResultKey), findsOneWidget);
+          expect(
+            tester
+                .widget<Text>(find.byKey(wideDiscoveryEmptyFilterSummaryKey))
+                .data,
+            '当前筛选：近期优先 · 50P+ · +1 / ×1',
+          );
+          expect(find.byKey(wideDiscoveryEmptyResetButtonKey), findsOneWidget);
+
+          // Tap '+ 纯爱 ×' in collapsed strip -> clears boost in one tap and updates count badge.
+          await tester.tap(find.byKey(wideDiscoveryTagSteeringChipKey('纯爱')));
+          await tester.pumpAndSettle();
+          expect(loaderCalls, callsAfterSearch);
+          expect(find.text('+ 纯爱 ×'), findsNothing);
+          expect(find.text('× 短篇'), findsOneWidget);
+          expect(
+            tester
+                .widget<Text>(
+                  find.descendant(
+                    of: find.byKey(wideDiscoveryPoolToggleKey),
+                    matching: find.byType(Text),
+                  ),
+                )
+                .data,
+            '查看标签 (1)',
+          );
+
+          // Tap inline reset on empty result card -> restores defaults and refreshes picks locally.
+          await tester.ensureVisible(
+            find.byKey(wideDiscoveryEmptyResetButtonKey),
+          );
+          await tester.tap(find.byKey(wideDiscoveryEmptyResetButtonKey));
+          await tester.pumpAndSettle();
+          expect(loaderCalls, callsAfterSearch);
+          expect(find.byKey(wideDiscoveryResetPresetsButtonKey), findsNothing);
+          expect(find.byKey(wideDiscoveryActiveSteeringBarKey), findsNothing);
+          expect(find.byKey(wideDiscoveryEmptyResultKey), findsNothing);
+          expect(find.byKey(discoveryItemKey(901)), findsOneWidget);
+          expect(tester.takeException(), isNull);
         },
       );
 

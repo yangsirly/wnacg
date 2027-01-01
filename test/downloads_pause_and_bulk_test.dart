@@ -758,4 +758,79 @@ void main() {
       expect(allDone.every((d) => d.status == downloadStatusSuccess), isTrue);
     },
   );
+
+  test(
+    'multi-chunk SQL IN boundary (>500 IDs) slices cleanly across push, pause, resume, early-stop, and delete',
+    () async {
+      const count = 501;
+      final comicList = List<ComicSimple>.generate(
+        count,
+        (i) => ComicSimple(
+          id: 4000 + i,
+          cover: '',
+          title: 'Chunked Comic $i',
+          favouriteId: 0,
+        ),
+      );
+      final allIds = comicList.map((c) => c.id).toList(growable: false);
+
+      final holdGate = Completer<void>();
+      configureDownloadManager(
+        dataSource: DownloadDataSource(
+          fetchComicInfo: ({required String host, required int id}) async {
+            await holdGate.future;
+            return const ComicInfoResult(
+              comicInfo: ComicInfo(labels: [], tags: [], description: ''),
+              uploader: Uploader(name: ''),
+            );
+          },
+          fetchComicPages: ({required String host, required int id}) async {
+            await holdGate.future;
+            return const ComicPagesResult(pages: []);
+          },
+          cacheImage: source.toDataSource().cacheImage,
+        ),
+        maxRetryAttempts: 1,
+        retryBaseDelay: Duration.zero,
+      );
+
+      // 1. pushToDownloads inserts all 501 comics across 2 chunks (500 + 1).
+      await pushToDownloads(host: 'https://chunk.test', comics: comicList);
+      expect((await downloads()).downloads.length, count);
+
+      // 2. pauseDownloadsByIds pauses all 501 comics across 2 chunks.
+      await methods.pauseDownloadsByIds(allIds);
+      final afterPause = (await downloads()).downloads;
+      expect(afterPause.length, count);
+      expect(afterPause.every((d) => d.status == downloadStatusPaused), isTrue);
+
+      // 3. resumeDownloadsByIds resumes all 501 comics across 2 chunks,
+      // performing 2 batched downloads SELECTs (500 + 1) in hydration.
+      resetDebugDownloadsSelectCountForTest();
+      await methods.resumeDownloadsByIds(allIds);
+      expect(debugDownloadsSelectCountForTest, 2);
+      final afterResume = (await downloads()).downloads;
+      expect(
+        afterResume.every((d) => d.status == downloadStatusPending),
+        isTrue,
+      );
+
+      // 4. Early stop while multi-chunk resume is in flight does not throw and
+      // halts work cleanly.
+      await methods.pauseDownloadsByIds(allIds);
+      final resumeFuture = methods.resumeDownloadsByIds(allIds);
+      await stopDownloads();
+      await resumeFuture;
+
+      // 5. deleteDownloadsByIds deletes all 501 comics across 2 chunks
+      // (including 2 batched SELECTs for tag-cache preservation).
+      resetDebugDownloadsSelectCountForTest();
+      await methods.deleteDownloadsByIds(allIds);
+      expect(debugDownloadsSelectCountForTest, 2);
+      expect((await downloads()).downloads, isEmpty);
+
+      holdGate.complete();
+      await waitForDownloadsIdle();
+    },
+  );
 }

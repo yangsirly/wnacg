@@ -137,16 +137,6 @@ class _DownloadStorageLocationTileState
       return;
     }
 
-    // Pause active downloads before prompting Keep vs Move.
-    try {
-      await (widget.onPauseDownloads ?? pauseAllDownloads)();
-    } catch (_) {
-      // Continue safely if no active downloads or storage is idle.
-    }
-    if (!mounted) {
-      return;
-    }
-
     final choice = await _showSwitchConfirmationDialog(
       context,
       fromVolume: active,
@@ -162,13 +152,25 @@ class _DownloadStorageLocationTileState
     );
   }
 
+  Future<void> _pauseActiveDownloadsSafely() async {
+    try {
+      await (widget.onPauseDownloads ?? pauseAllDownloads)();
+    } catch (_) {
+      // Continue safely if no active downloads or storage is idle.
+    }
+  }
+
   Future<void> _applyVolumeSwitch({
     required DownloadStorageVolume target,
     required bool moveExisting,
   }) async {
     if (!moveExisting) {
       try {
-        await switchDownloadStorageVolume(target: target, moveExisting: false);
+        await switchDownloadStorageVolume(
+          target: target,
+          moveExisting: false,
+          pauseActiveDownloads: _pauseActiveDownloadsSafely,
+        );
         invalidateDownloadSizeCache();
         unawaited(
           widget.downloadSizeController?.refreshSize(forceRefresh: true),
@@ -234,6 +236,7 @@ class _DownloadStorageLocationTileState
       final result = await switchDownloadStorageVolume(
         target: target,
         moveExisting: true,
+        pauseActiveDownloads: _pauseActiveDownloadsSafely,
         onProgress: (DownloadMigrationProgress progress) {
           progressNotifier.value = progress;
         },
@@ -303,7 +306,7 @@ Future<_SwitchStorageAction?> _showSwitchConfirmationDialog(
         key: downloadStorageSwitchDialogKey,
         title: const Text('切换下载存储位置'),
         content: Text(
-          '即将把新下载保存至「${toVolume.label}」（当前进行中的下载任务已暂停）。\n\n'
+          '即将把新下载保存至「${toVolume.label}」（确认后将暂停当前进行中的下载任务）。\n\n'
           '• 保留现有下载：原位置「${fromVolume.label}」中的已下载漫画保持不动，仍可正常离线阅读。\n'
           '• 迁移现有下载：校验空间后安全复制并验证文件，完成后再清理原位置文件。',
         ),

@@ -10,9 +10,6 @@ import 'package:wnacg/backend/site.dart' show defaultSiteUserAgent;
 
 const String defaultJmPublishPageUrl = 'https://jmcomicgo.org/';
 
-/// Legacy entry point; retained for callers, not queried by default.
-const String defaultJmPublishRedirectUrl = 'https://jm365.work/3YeBdF';
-
 /// Publication hosts, including the checked 301 landing host, are never albums.
 const Set<String> defaultJmPublishPageHosts = <String>{
   'jmcomicgo.org',
@@ -25,9 +22,6 @@ const int defaultJmDiscoveryMaxRedirects = 1;
 const Duration defaultJmDiscoveryCacheTtl = Duration(minutes: 15);
 const Duration defaultJmDiscoveryFailureTtl = Duration(minutes: 1);
 const int defaultJmDiscoveryMaxHosts = 6;
-
-/// Compatibility option: each provider now needs just one cache entry.
-const int defaultJmDiscoveryMaxCacheEntries = 1;
 const Set<int> jmRedirectStatusCodes = <int>{301, 302, 303, 307, 308};
 const List<String> _webRouteContainerSelectors = <String>[
   'div.international span',
@@ -230,7 +224,6 @@ class JmPublishPageHostProvider {
   final int maxHosts;
   final Duration cacheTtl;
   final Duration failureCacheTtl;
-  final int maxCacheEntries;
   final DateTime Function() _clock;
   List<String>? _cached;
   DateTime? _expiresAt;
@@ -245,7 +238,6 @@ class JmPublishPageHostProvider {
     this.maxHosts = defaultJmDiscoveryMaxHosts,
     this.cacheTtl = defaultJmDiscoveryCacheTtl,
     this.failureCacheTtl = defaultJmDiscoveryFailureTtl,
-    this.maxCacheEntries = defaultJmDiscoveryMaxCacheEntries,
     DateTime Function()? clock,
   }) : publishUrls = List<Uri>.unmodifiable(
          publishUrls ?? [Uri.parse(defaultJmPublishPageUrl)],
@@ -260,15 +252,7 @@ class JmPublishPageHostProvider {
   Future<List<String>> call({http.Client? overrideClient}) async {
     // An override is isolated from the singleton's cache/client/in-flight work.
     if (overrideClient != null) {
-      return JmPublishPageHostProvider(
-        publishUrls: publishUrls,
-        client: overrideClient,
-        timeout: timeout,
-        maxResponseBytes: maxResponseBytes,
-        maxRedirects: maxRedirects,
-        maxHosts: maxHosts,
-        maxCacheEntries: 0,
-      )();
+      return _discover(overrideClient: overrideClient);
     }
     if (_cached != null && _clock().isBefore(_expiresAt!)) return _cached!;
     final pending = _inFlight ??= _discover();
@@ -279,8 +263,8 @@ class JmPublishPageHostProvider {
     }
   }
 
-  Future<List<String>> _discover() async {
-    final effectiveClient = client ?? sharedJmHttpClient();
+  Future<List<String>> _discover({http.Client? overrideClient}) async {
+    final effectiveClient = overrideClient ?? client ?? sharedJmHttpClient();
     final clock = Stopwatch()..start();
     final visited = <Uri>{};
     List<String> hosts = const [];
@@ -326,7 +310,7 @@ class JmPublishPageHostProvider {
       if (hosts.isNotEmpty) break;
     }
     final immutable = List<String>.unmodifiable(hosts);
-    if (maxCacheEntries > 0) {
+    if (overrideClient == null) {
       _cached = immutable;
       _expiresAt = _clock().add(hosts.isEmpty ? failureCacheTtl : cacheTtl);
     }

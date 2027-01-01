@@ -872,13 +872,6 @@ class DiscoverExclusionBridge extends ChangeNotifier {
 
 DiscoverExclusionBridge discoverExclusionBridge = DiscoverExclusionBridge();
 
-/// Replaces the global [discoverExclusionBridge] for isolated tests.
-@visibleForTesting
-void configureDiscoverExclusionBridgeForTest(DiscoverExclusionBridge bridge) {
-  discoverExclusionBridge.dispose();
-  discoverExclusionBridge = bridge;
-}
-
 /// Restores the default [discoverExclusionBridge] after tests.
 @visibleForTesting
 void resetDiscoverExclusionBridgeForTest() {

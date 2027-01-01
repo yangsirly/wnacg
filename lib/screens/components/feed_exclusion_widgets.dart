@@ -141,170 +141,33 @@ class ComicFilterEmptyView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    final iconColor = colors.onSurface.withValues(alpha: 0.55);
-    final pagerContext = filterContext;
-    final hasMorePages = pagerContext?.hasMorePages ?? false;
-    final isLoadingNextPage = pagerContext?.isLoadingNextPage ?? false;
-    final hasError = pagerContext?.loadNextPageError != null;
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints constraints) {
-        return SingleChildScrollView(
-          key: scrollViewKey,
-          physics: const AlwaysScrollableScrollPhysics(),
-          child: ConstrainedBox(
-            constraints: BoxConstraints(minHeight: constraints.maxHeight),
-            child: Center(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 24,
-                  vertical: 28,
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      width: 64,
-                      height: 64,
-                      decoration: BoxDecoration(
-                        color: colors.surfaceContainerLow,
-                        shape: BoxShape.circle,
-                      ),
-                      alignment: Alignment.center,
-                      child: Icon(
-                        Icons.filter_alt_off_outlined,
-                        size: 32,
-                        color: iconColor,
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    Text(
-                      titleText,
-                      textAlign: TextAlign.center,
-                      style: theme.textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 6),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 280),
-                      child: Text(
-                        subtitleText,
-                        textAlign: TextAlign.center,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: colors.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                    if (hasError) ...[
-                      const SizedBox(height: 10),
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 280),
-                        child: Text(
-                          '加载下一页失败，请检查网络后重试。',
-                          key: errorKey,
-                          textAlign: TextAlign.center,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: colors.error,
-                          ),
-                        ),
-                      ),
-                    ],
-                    const SizedBox(height: 20),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 260),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (hasMorePages) ...[
-                            SizedBox(
-                              width: double.infinity,
-                              child: FilledButton(
-                                key: loadNextButtonKey,
-                                style: FilledButton.styleFrom(
-                                  minimumSize: const Size(double.infinity, 44),
-                                ),
-                                onPressed: isLoadingNextPage
-                                    ? null
-                                    : pagerContext?.onLoadNextPage,
-                                child: isLoadingNextPage
-                                    ? const Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.center,
-                                        children: [
-                                          SizedBox(
-                                            width: 16,
-                                            height: 16,
-                                            child: CircularProgressIndicator(
-                                              strokeWidth: 2,
-                                            ),
-                                          ),
-                                          SizedBox(width: 8),
-                                          Flexible(
-                                            child: Text(
-                                              '正在加载下一页…',
-                                              textAlign: TextAlign.center,
-                                            ),
-                                          ),
-                                        ],
-                                      )
-                                    : Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.center,
-                                        children: [
-                                          Flexible(
-                                            child: Text(
-                                              hasError ? '重试加载下一页' : '加载下一页',
-                                              textAlign: TextAlign.center,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 6),
-                                          Icon(
-                                            hasError
-                                                ? Icons.refresh_rounded
-                                                : Icons.arrow_downward_rounded,
-                                            size: 18,
-                                          ),
-                                        ],
-                                      ),
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-                          ],
-                          Wrap(
-                            spacing: 12,
-                            runSpacing: 8,
-                            alignment: WrapAlignment.center,
-                            children: [
-                              FilledButton.tonal(
-                                key: showAllButtonKey,
-                                style: FilledButton.styleFrom(
-                                  minimumSize: const Size(88, 44),
-                                ),
-                                onPressed: onShowAll,
-                                child: const Text('查看全部'),
-                              ),
-                              OutlinedButton(
-                                key: secondaryActionButtonKey,
-                                style: OutlinedButton.styleFrom(
-                                  minimumSize: const Size(88, 44),
-                                ),
-                                onPressed: onSecondaryAction,
-                                child: Text(secondaryActionLabel),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
+    return ComicFilterEmptyScaffold(
+      filterContext: filterContext,
+      titleText: titleText,
+      subtitleText: subtitleText,
+      scrollViewKey: scrollViewKey,
+      errorKey: errorKey,
+      loadNextButtonKey: loadNextButtonKey,
+      secondaryActionSpacing: 12,
+      secondaryAction: Wrap(
+        spacing: 12,
+        runSpacing: 8,
+        alignment: WrapAlignment.center,
+        children: [
+          FilledButton.tonal(
+            key: showAllButtonKey,
+            style: FilledButton.styleFrom(minimumSize: const Size(88, 44)),
+            onPressed: onShowAll,
+            child: const Text('查看全部'),
           ),
-        );
-      },
+          OutlinedButton(
+            key: secondaryActionButtonKey,
+            style: OutlinedButton.styleFrom(minimumSize: const Size(88, 44)),
+            onPressed: onSecondaryAction,
+            child: Text(secondaryActionLabel),
+          ),
+        ],
+      ),
     );
   }
 }

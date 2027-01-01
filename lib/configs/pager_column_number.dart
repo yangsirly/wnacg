@@ -17,7 +17,6 @@ const int _kAutoColumnMax = 6;
 int _pagerColumnNumber = pagerColumnNumberAuto;
 
 int get pagerColumnNumber => _pagerColumnNumber;
-bool get isPagerColumnNumberAuto => _pagerColumnNumber == pagerColumnNumberAuto;
 final ValueNotifier<int> pageColumnEvent = ValueNotifier<int>(0);
 
 Future<void> initPagerColumnCount() async {

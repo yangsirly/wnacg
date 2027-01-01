@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../backend/search_query.dart';
@@ -43,6 +45,15 @@ const Key addTagToTemplateNewNameInputKey = Key(
 const Key addTagToTemplateCreateButtonKey = Key(
   'ADD_TAG_TO_TEMPLATE_CREATE_BUTTON',
 );
+const Key deleteExclusionTemplateConfirmDialogKey = Key(
+  'DELETE_EXCLUSION_TEMPLATE_CONFIRM_DIALOG',
+);
+const Key deleteExclusionTemplateConfirmButtonKey = Key(
+  'DELETE_EXCLUSION_TEMPLATE_CONFIRM_BUTTON',
+);
+const Key deleteExclusionTemplateCancelButtonKey = Key(
+  'DELETE_EXCLUSION_TEMPLATE_CANCEL_BUTTON',
+);
 
 final RegExp _tagSplitPattern = RegExp(r'[,，\n]+');
 
@@ -58,14 +69,19 @@ Future<void> _ensureTemplatesLoadedBestEffort() async {
   }
 }
 
-void _showTemplateSnackBar(BuildContext context, String message) {
+void _showTemplateSnackBar(
+  BuildContext context,
+  String message, {
+  Duration duration = const Duration(seconds: 2),
+  SnackBarAction? action,
+}) {
   if (!context.mounted) return;
   final messenger = ScaffoldMessenger.maybeOf(context);
   if (messenger == null) return;
   messenger
     ..hideCurrentSnackBar()
     ..showSnackBar(
-      SnackBar(duration: const Duration(seconds: 2), content: Text(message)),
+      SnackBar(duration: duration, content: Text(message), action: action),
     );
 }
 
@@ -414,139 +430,274 @@ Future<void> showManageExclusionTemplatesSheet(BuildContext context) async {
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
-    builder: (BuildContext sheetContext) {
-      final theme = Theme.of(sheetContext);
+    backgroundColor: Colors.transparent,
+    elevation: 0,
+    builder: (BuildContext modalContext) {
+      final theme = Theme.of(modalContext);
       final colors = theme.colorScheme;
-      final maxHeight = MediaQuery.sizeOf(sheetContext).height * 0.75;
-      return ConstrainedBox(
-        key: manageExclusionTemplatesSheetKey,
-        constraints: BoxConstraints(maxHeight: maxHeight),
-        child: Padding(
-          padding: EdgeInsets.only(
-            bottom: MediaQuery.viewInsetsOf(sheetContext).bottom,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 14, 12, 8),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        '管理排除模板',
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w600,
+      final maxHeight = MediaQuery.sizeOf(modalContext).height * 0.75;
+      final sheetBackgroundColor =
+          theme.bottomSheetTheme.modalBackgroundColor ??
+          theme.bottomSheetTheme.backgroundColor ??
+          colors.surfaceContainerLow;
+      return ScaffoldMessenger(
+        child: Scaffold(
+          backgroundColor: Colors.transparent,
+          body: Builder(
+            builder: (BuildContext sheetContext) {
+              return Stack(
+                children: [
+                  Positioned.fill(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () => Navigator.of(modalContext).pop(),
+                    ),
+                  ),
+                  Align(
+                    alignment: Alignment.bottomCenter,
+                    child: Material(
+                      color: sheetBackgroundColor,
+                      shape: const RoundedRectangleBorder(
+                        borderRadius: BorderRadius.vertical(
+                          top: Radius.circular(28),
                         ),
                       ),
-                    ),
-                    FilledButton.tonalIcon(
-                      key: manageExclusionTemplatesCreateButtonKey,
-                      onPressed: () => _showTemplateEditorDialog(sheetContext),
-                      icon: const Icon(Icons.add, size: 18),
-                      label: const Text('新建模板'),
-                    ),
-                  ],
-                ),
-              ),
-              const Divider(height: 1),
-              Flexible(
-                child: ValueListenableBuilder<int>(
-                  valueListenable: searchExclusionTemplatesEvent,
-                  builder: (context, _, _) {
-                    final templates = searchExclusionTemplates;
-                    if (templates.isEmpty) {
-                      return Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 20,
-                          vertical: 28,
-                        ),
-                        child: Text(
-                          '暂无排除模板，点击右上角“新建模板”或在搜索栏“存为模板”即可创建。',
-                          textAlign: TextAlign.center,
-                          style: theme.textTheme.bodyMedium?.copyWith(
-                            color: colors.onSurfaceVariant,
+                      clipBehavior: Clip.antiAlias,
+                      child: ConstrainedBox(
+                        key: manageExclusionTemplatesSheetKey,
+                        constraints: BoxConstraints(maxHeight: maxHeight),
+                        child: Padding(
+                          padding: EdgeInsets.only(
+                            bottom: MediaQuery.viewInsetsOf(
+                              sheetContext,
+                            ).bottom,
                           ),
-                        ),
-                      );
-                    }
-                    return ListView.separated(
-                      shrinkWrap: true,
-                      itemCount: templates.length,
-                      separatorBuilder: (_, _) => const Divider(height: 1),
-                      itemBuilder: (context, index) {
-                        final template = templates[index];
-                        final tagsPreview = template.tags.isEmpty
-                            ? '暂无标签'
-                            : template.tags.map((t) => '-$t').join(' ');
-                        return ListTile(
-                          key: ValueKey<String>(
-                            'MANAGE_EXCLUSION_TEMPLATE_ITEM_${template.id}',
-                          ),
-                          title: Text(
-                            '${template.name} (${template.tags.length})',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          subtitle: Text(
-                            tagsPreview,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: colors.onSurfaceVariant,
-                            ),
-                          ),
-                          trailing: Row(
+                          child: Column(
                             mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              IconButton(
-                                key: ValueKey<String>(
-                                  'MANAGE_EXCLUSION_TEMPLATE_EDIT_${template.id}',
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  16,
+                                  14,
+                                  12,
+                                  8,
                                 ),
-                                tooltip: '编辑',
-                                icon: const Icon(Icons.edit_outlined, size: 20),
-                                onPressed: () => _showTemplateEditorDialog(
-                                  sheetContext,
-                                  existing: template,
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        '管理排除模板',
+                                        style: theme.textTheme.titleMedium
+                                            ?.copyWith(
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                      ),
+                                    ),
+                                    FilledButton.tonalIcon(
+                                      key:
+                                          manageExclusionTemplatesCreateButtonKey,
+                                      onPressed: () =>
+                                          _showTemplateEditorDialog(
+                                            sheetContext,
+                                          ),
+                                      icon: const Icon(Icons.add, size: 18),
+                                      label: const Text('新建模板'),
+                                    ),
+                                  ],
                                 ),
                               ),
-                              IconButton(
-                                key: ValueKey<String>(
-                                  'MANAGE_EXCLUSION_TEMPLATE_DELETE_${template.id}',
-                                ),
-                                tooltip: '删除',
-                                icon: Icon(
-                                  Icons.delete_outline,
-                                  size: 20,
-                                  color: colors.error,
-                                ),
-                                onPressed: () async {
-                                  final deleted =
-                                      await deleteSearchExclusionTemplate(
-                                        template.id,
+                              const Divider(height: 1),
+                              Flexible(
+                                child: ValueListenableBuilder<int>(
+                                  valueListenable:
+                                      searchExclusionTemplatesEvent,
+                                  builder: (context, _, _) {
+                                    final templates = searchExclusionTemplates;
+                                    if (templates.isEmpty) {
+                                      return Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 20,
+                                          vertical: 28,
+                                        ),
+                                        child: Text(
+                                          '暂无排除模板，点击右上角“新建模板”或在搜索栏“存为模板”即可创建。',
+                                          textAlign: TextAlign.center,
+                                          style: theme.textTheme.bodyMedium
+                                              ?.copyWith(
+                                                color: colors.onSurfaceVariant,
+                                              ),
+                                        ),
                                       );
-                                  if (deleted && context.mounted) {
-                                    _showTemplateSnackBar(
-                                      context,
-                                      '已删除模板「${template.name}」',
+                                    }
+                                    return ListView.separated(
+                                      shrinkWrap: true,
+                                      itemCount: templates.length,
+                                      separatorBuilder: (_, _) =>
+                                          const Divider(height: 1),
+                                      itemBuilder: (context, index) {
+                                        final template = templates[index];
+                                        final tagsPreview =
+                                            template.tags.isEmpty
+                                            ? '暂无标签'
+                                            : template.tags
+                                                  .map((t) => '-$t')
+                                                  .join(' ');
+                                        return ListTile(
+                                          key: ValueKey<String>(
+                                            'MANAGE_EXCLUSION_TEMPLATE_ITEM_${template.id}',
+                                          ),
+                                          title: Text(
+                                            '${template.name} (${template.tags.length})',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                          subtitle: Text(
+                                            tagsPreview,
+                                            maxLines: 2,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: theme.textTheme.bodySmall
+                                                ?.copyWith(
+                                                  color:
+                                                      colors.onSurfaceVariant,
+                                                ),
+                                          ),
+                                          trailing: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              IconButton(
+                                                key: ValueKey<String>(
+                                                  'MANAGE_EXCLUSION_TEMPLATE_EDIT_${template.id}',
+                                                ),
+                                                tooltip: '编辑',
+                                                icon: const Icon(
+                                                  Icons.edit_outlined,
+                                                  size: 20,
+                                                ),
+                                                onPressed: () =>
+                                                    _showTemplateEditorDialog(
+                                                      sheetContext,
+                                                      existing: template,
+                                                    ),
+                                              ),
+                                              IconButton(
+                                                key: ValueKey<String>(
+                                                  'MANAGE_EXCLUSION_TEMPLATE_DELETE_${template.id}',
+                                                ),
+                                                tooltip: '删除',
+                                                icon: Icon(
+                                                  Icons.delete_outline,
+                                                  size: 20,
+                                                  color: colors.error,
+                                                ),
+                                                onPressed: () async {
+                                                  final confirmed = await showDialog<bool>(
+                                                    context: sheetContext,
+                                                    builder: (BuildContext dialogContext) {
+                                                      return AlertDialog(
+                                                        key:
+                                                            deleteExclusionTemplateConfirmDialogKey,
+                                                        title: const Text(
+                                                          '删除排除模板',
+                                                        ),
+                                                        content: Text(
+                                                          '确定要删除模板「${template.name}」（共 ${template.tags.length} 个标签）吗？',
+                                                        ),
+                                                        actions: [
+                                                          TextButton(
+                                                            key:
+                                                                deleteExclusionTemplateCancelButtonKey,
+                                                            onPressed: () =>
+                                                                Navigator.of(
+                                                                  dialogContext,
+                                                                ).pop(false),
+                                                            child: const Text(
+                                                              '取消',
+                                                            ),
+                                                          ),
+                                                          FilledButton(
+                                                            key:
+                                                                deleteExclusionTemplateConfirmButtonKey,
+                                                            style: FilledButton.styleFrom(
+                                                              backgroundColor:
+                                                                  colors.error,
+                                                              foregroundColor:
+                                                                  colors
+                                                                      .onError,
+                                                            ),
+                                                            onPressed: () =>
+                                                                Navigator.of(
+                                                                  dialogContext,
+                                                                ).pop(true),
+                                                            child: const Text(
+                                                              '删除',
+                                                            ),
+                                                          ),
+                                                        ],
+                                                      );
+                                                    },
+                                                  );
+                                                  if (confirmed != true) return;
+                                                  final deletedIndex =
+                                                      searchExclusionTemplates
+                                                          .indexWhere(
+                                                            (t) =>
+                                                                t.id ==
+                                                                template.id,
+                                                          );
+                                                  final deleted =
+                                                      await deleteSearchExclusionTemplate(
+                                                        template.id,
+                                                      );
+                                                  if (deleted &&
+                                                      sheetContext.mounted) {
+                                                    _showTemplateSnackBar(
+                                                      sheetContext,
+                                                      '已删除模板「${template.name}」',
+                                                      duration: const Duration(
+                                                        seconds: 5,
+                                                      ),
+                                                      action: SnackBarAction(
+                                                        label: '撤销',
+                                                        onPressed: () {
+                                                          unawaited(
+                                                            restoreSearchExclusionTemplate(
+                                                              template,
+                                                              index:
+                                                                  deletedIndex >=
+                                                                      0
+                                                                  ? deletedIndex
+                                                                  : null,
+                                                            ),
+                                                          );
+                                                        },
+                                                      ),
+                                                    );
+                                                  }
+                                                },
+                                              ),
+                                            ],
+                                          ),
+                                          onTap: () =>
+                                              _showTemplateEditorDialog(
+                                                sheetContext,
+                                                existing: template,
+                                              ),
+                                        );
+                                      },
                                     );
-                                  }
-                                },
+                                  },
+                                ),
                               ),
                             ],
                           ),
-                          onTap: () => _showTemplateEditorDialog(
-                            sheetContext,
-                            existing: template,
-                          ),
-                        );
-                      },
-                    );
-                  },
-                ),
-              ),
-            ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
         ),
       );

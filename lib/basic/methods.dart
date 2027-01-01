@@ -482,6 +482,25 @@ class Methods {
     }
   }
 
+  Future<void> androidSetWindowPrivacy({
+    required bool hideRecents,
+    required bool blockScreenshots,
+  }) async {
+    if (defaultTargetPlatform != TargetPlatform.android) {
+      return;
+    }
+    try {
+      await _channel.invokeMethod<void>("androidSetWindowPrivacy", {
+        "hideRecents": hideRecents,
+        "blockScreenshots": blockScreenshots,
+      });
+    } on MissingPluginException {
+      // Ignore when the native platform channel is unavailable (e.g. unit tests).
+    } on PlatformException {
+      // Best-effort privacy flag; never disrupt reading.
+    }
+  }
+
   Future<LoginUser> loginUser() {
     return account.loginUser(host: host);
   }
